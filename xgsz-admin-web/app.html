@@ -1450,8 +1450,9 @@
         <div style="margin:-6px 0 12px;font-size:0.78125rem;color:#64748b">设备台账：服务器 / GPU / 集群 / 网络设备的登记、变更与拓扑入口。</div>
         <div class="toolbar" id="assetTabs" style="margin-bottom:8px"></div>
         <div class="toolbar">
-          <input id="assetKw" placeholder="搜索 名称/编号/负责人/标签/位置" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadAssets()">
-          <button class="btn" onclick="loadAssets()">查询</button>
+          <input id="assetKw" placeholder="搜索 名称/编号/负责人/标签/位置" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229){ASSET_PAGE=1;loadAssets()}">
+          <button class="btn" onclick="ASSET_PAGE=1;loadAssets()">查询</button>
+          <button class="btn" onclick="document.getElementById('assetKw').value='';filterAssetStatus('')">重置筛选</button>
           <button class="btn ghost m-hide" onclick="exportAssets()">⬇ 导出</button>
           <button class="btn ghost" data-perm="assetAdd" onclick="toggleAssetForm()">➕ 新增</button>
           <button class="btn ghost m-hide" onclick="loadChangeLog()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="14" height="14" style="vertical-align:-2px;margin-right:4px"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 8v4l3 2"/></svg>变更记录</button>
