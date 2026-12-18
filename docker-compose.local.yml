@@ -1,0 +1,15 @@
+services:
+  backend:
+    image: xgsz/admin-backend:local
+    volumes:
+      - ./xgsz-admin/.env.local:/app/.env:ro
+      - ./data:/data:ro
+      - ./tools:/tools:ro
+  celery-worker:
+    image: xgsz/admin-backend:local
+    volumes:
+      - ./xgsz-admin/.env.local:/app/.env:ro
+  celery-beat:
+    image: xgsz/admin-backend:local
+    volumes:
+      - ./xgsz-admin/.env.local:/app/.env:ro
