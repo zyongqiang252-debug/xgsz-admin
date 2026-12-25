@@ -75,14 +75,25 @@ class SSHConsumer(WebsocketConsumer):
         self.cols = ''
         self.rows = ''
         self.stream = None
-        self.kube_stream = None
+        self.kub_stream = None
 
     def connect(self):
+        user_obj = self.scope.get('user')
+        if (
+            not isinstance(user_obj, User)
+            or not getattr(user_obj, 'is_authenticated', False)
+            or not user_obj.is_active
+            or not user_obj.is_superuser
+        ):
+            self.close(code=4403)
+            return
+
         logger.info(self.scope["url_route"])
-        self.namespace = self.scope["url_route"]["kwargs"]["ns"]
-        self.name = self.scope["url_route"]["kwargs"]["pod_name"]
-        self.cols = self.scope["url_route"]["kwargs"]["cols"]
-        self.rows = self.scope["url_route"]["kwargs"]["rows"]
+        kwargs = self.scope["url_route"]["kwargs"]
+        self.namespace = kwargs["ns"]
+        self.name = kwargs["pod_name"]
+        self.cols = kwargs["cols"]
+        self.rows = kwargs["rows"]
         self.stream = KubeApi(self.name, self.namespace).pod_exec(self.cols, self.rows)
         # kube exec
         self.kub_stream = K8SStreamThread(self, self.stream)
@@ -90,42 +101,39 @@ class SSHConsumer(WebsocketConsumer):
         self.kub_stream.start()
         self.accept()
 
-        name = self.scope['user']
-        user_obj = User.objects.filter(name=name).first()
-        user_group = user_obj.roles.all()
-        if user_group:
-            group = str(user_group[0]).strip()
-            if group == 'test' and self.namespace not in ['release', 'dingtalk']:
-                self.check_permissions()
-            elif group == 'develop' and self.namespace not in ['develop', 'dingtalk']:
-                self.check_permissions()
-            else:
+    def _cleanup_streams(self):
+        if self.stream is not None:
+            try:
+                self.stream.write_stdin('exit\r')
+            except Exception:
                 pass
-        else:
-            self.check_permissions()
+            try:
+                self.stream.close()
+            except Exception:
+                pass
+        if self.kub_stream is not None:
+            try:
+                self.kub_stream.stop()
+            except Exception:
+                pass
 
     def disconnect(self, close_code):
         try:
-            self.stream.write_stdin('exit\r')
-            self.stream.close()
+            self._cleanup_streams()
             self.close()
         finally:
-            self.kub_stream.stop()
             raise StopConsumer()
 
     def receive(self, text_data=None, bytes_data=None):
         try:
             self.stream.write_stdin(text_data)
         except Exception:
-            self.stream.write_stdin('exit\r')
-            self.stream.close()
-            self.kub_stream.stop()
+            self._cleanup_streams()
             self.close()
 
     def check_permissions(self):
         self.send(text_data='您无权限访问, 请联系运维人员！\n')
-        self.stream.close()
-        self.kub_stream.stop()
+        self._cleanup_streams()
         self.close()
         return False
 
@@ -135,8 +143,9 @@ class SSHConsumer(WebsocketConsumer):
         :param message:
         :return:
         """
-        self.stream.close()
-        self.kub_stream.stop()
-        self.close()
-        raise StopConsumer()
+        try:
+            self._cleanup_streams()
+            self.close()
+        finally:
+            raise StopConsumer()
 

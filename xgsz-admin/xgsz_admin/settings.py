@@ -10,23 +10,37 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/3.1/ref/settings/
 """
 import os
+import sys
 from pathlib import Path
 import datetime
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 from decouple import config
+from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/3.1/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-# 注意：默认值仅用于本地开发/演示，生产环境必须在 .env 或环境变量中提供随机 SECRET_KEY
-SECRET_KEY = config('SECRET_KEY', default='dev-only-insecure-secret-key-change-in-production')
-
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = config('DEBUG', default=False, cast=bool)
+
+# SECURITY WARNING: keep the secret key used in production secret!
+# 注意：默认值仅用于本地开发/测试，生产环境必须在 .env 或环境变量中提供至少 32 位的随机 SECRET_KEY
+_INSECURE_DEFAULT_SECRET = 'dev-only-insecure-secret-key-change-in-production'
+_RUNNING_TESTS = any(arg in ('test', 'pytest') for arg in sys.argv)
+_RAW_SECRET_KEY = config('SECRET_KEY', default='').strip()
+
+if not DEBUG and not _RUNNING_TESTS:
+    if (
+        not _RAW_SECRET_KEY
+        or _RAW_SECRET_KEY == _INSECURE_DEFAULT_SECRET
+        or len(_RAW_SECRET_KEY) < 32
+    ):
+        raise ImproperlyConfigured('生产环境（DEBUG=False）必须在环境变量中配置不少于 32 位的随机 SECRET_KEY')
+
+SECRET_KEY = _RAW_SECRET_KEY or _INSECURE_DEFAULT_SECRET
 
 ALLOWED_HOSTS = [h.strip() for h in config('ALLOWED_HOSTS', default='*').split(',') if h.strip()]
 
@@ -199,7 +213,6 @@ REST_FRAMEWORK = {
         'rest_framework.authentication.TokenAuthentication',
         'rest_framework.authentication.BasicAuthentication',
         'rest_framework.authentication.SessionAuthentication',
-        'rest_framework_jwt.authentication.JSONWebTokenAuthentication',
     ],
     'DEFAULT_THROTTLE_CLASSES': ['utils.throttle.VisitThrottle'],
     'DEFAULT_THROTTLE_RATES': {

@@ -23,12 +23,10 @@ from django.conf import settings
 
 logger = logging.getLogger('default')
 
-JWT_SALT = settings.SECRET_KEY
-
 
 def create_token(payload, timeout=20):
     """
-    :param payload:  例如：{'id':1,'username':'xiaoming'}用户信息
+    :param payload:  例如：{'uid': 1, 'username': 'xiaoming', 'tv': 1}用户信息
     :param timeout: token的过期时间，默认20分钟
     :return: token
     """
@@ -36,10 +34,23 @@ def create_token(payload, timeout=20):
         'typ': 'jwt',
         'alg': 'HS256'
     }
-    logger.info('开始创建Token--->', payload)
-    payload['exp'] = datetime.datetime.utcnow() + datetime.timedelta(minutes=timeout)
-    result = jwt.encode(payload=payload, key=JWT_SALT, algorithm="HS256", headers=headers).decode('utf-8')
-    return result
+    data = dict(payload)
+    logger.info('开始创建Token: uid=%s, username=%s', data.get('uid'), data.get('username'))
+    data['exp'] = datetime.datetime.utcnow() + datetime.timedelta(minutes=timeout)
+    token = jwt.encode(payload=data, key=settings.SECRET_KEY, algorithm='HS256', headers=headers)
+    if isinstance(token, bytes):
+        token = token.decode('utf-8')
+    return token
+
+
+def issue_user_token(user, timeout=1440):
+    """为用户签发包含令牌版本的瘦载荷 JWT。"""
+    payload = {
+        'uid': user.id,
+        'username': user.username,
+        'tv': int(getattr(user, 'token_version', 1) or 1),
+    }
+    return create_token(payload, timeout=timeout)
 
 
 def parse_payload(token):
@@ -50,7 +61,13 @@ def parse_payload(token):
     """
     result = {'status': False, 'data': None, 'errmsg': None}
     try:
-        verified_payload = jwt.decode(token, JWT_SALT, True)
+        verified_payload = jwt.decode(
+            token,
+            settings.SECRET_KEY,
+            verify=True,
+            algorithms=['HS256'],
+            options={'verify_exp': True, 'require_exp': True},
+        )
         result['status'] = True
         result['data'] = verified_payload
     except exceptions.ExpiredSignatureError:

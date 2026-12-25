@@ -2674,6 +2674,9 @@ async function openProfile(){
       const o=document.createElement('option'); o.value=dept; o.textContent=dept; deptSel.appendChild(o);
     }
     deptSel.value=dept;
+    const isAdmin=!!(d.is_superuser || ['superadmin','admin'].indexOf(d.role)>=0 || (ME && (ME.is_superuser || ['superadmin','admin'].indexOf(ME.role)>=0)));
+    deptSel.disabled=!isAdmin;
+    deptSel.title=isAdmin?'':'仅超级管理员可修改所属部门';
     document.getElementById('pfEmail').value=d.email||'';
     document.getElementById('pfMobile').value=d.mobile||'';
     const roleKey = d.is_superuser ? 'superadmin' : (d.role || MY_ROLE || 'engineer');
@@ -2767,7 +2770,9 @@ async function saveProfile(){
   if(!name){ showMsg('请填写姓名','err'); return; }
   if(email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)){ showMsg('邮箱格式不正确','err'); return; }
   if(mobile && !/^1\d{10}$/.test(mobile)){ showMsg('手机号格式不正确（11 位）','err'); return; }
-  const body={ name:name, department:document.getElementById('pfDept').value, email:email, mobile:mobile };
+  const isAdmin=!!(ME && (ME.is_superuser || ['superadmin','admin'].indexOf(ME.role)>=0));
+  const body={ name:name, email:email, mobile:mobile };
+  if(isAdmin) body.department=document.getElementById('pfDept').value;
   try{
     const r=await fetch('/api/account/v1/user/profile',{method:'POST',headers:{'Content-Type':'application/json',...auth()},body:JSON.stringify(body)});
     const j=await r.json();
@@ -3432,8 +3437,8 @@ async function submitTask(){
       probe_port: probePort||null, probe_path: document.getElementById('tProbePath').value||'/healthz'};
     const r=await fetch('/api/k8s/v1/inference/task',{method:'POST',headers:{'Content-Type':'application/json',...auth()},body:JSON.stringify(body)});
     const j=await r.json();
-    if(j.errcode===0){ showMsg(taskType==='SERVICE'?'任务提交成功，Deployment + Service 已下发':'任务提交成功，Job 已下发','ok'); loadInfer(); }
-    else showMsg('提交失败：'+(j.errmsg||''),'err');
+    if(j.errcode===0 && (!j.data || j.data.status!=='SUBMIT_ERROR')){ showMsg(taskType==='SERVICE'?'任务提交成功，Deployment + Service 已下发':'任务提交成功，Job 已下发','ok'); loadInfer(); }
+    else{ showMsg('提交失败：'+(j.errmsg||(j.data&&j.data.error_msg)||'下发失败'),'err'); loadInfer(); }
   }catch(e){ showMsg('提交异常：'+e.message,'err'); }
 }
 async function loadK8sMeta(){
@@ -3526,8 +3531,8 @@ async function retryTask(id){
   try{
     const r=await fetch('/api/k8s/v1/inference/task/'+id+'/rerun',{method:'POST',headers:{'Content-Type':'application/json',...auth()},body:'{}'});
     const j=await r.json();
-    if(j.errcode===0){ showMsg('已创建重跑任务','ok'); loadInfer(); }
-    else showMsg('重跑失败：'+(j.errmsg||''),'err');
+    if(j.errcode===0 && (!j.data || j.data.status!=='SUBMIT_ERROR')){ showMsg('已创建重跑任务','ok'); loadInfer(); }
+    else{ showMsg('重跑失败：'+(j.errmsg||(j.data&&j.data.error_msg)||'下发失败'),'err'); loadInfer(); }
   }catch(e){ showMsg('重跑异常：'+e.message,'err'); }
 }
 let NODE_CLUSTERS_READY=false;

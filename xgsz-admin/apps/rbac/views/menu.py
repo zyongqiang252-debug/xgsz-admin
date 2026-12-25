@@ -37,8 +37,9 @@ class MenuView(ModelViewSet):
     """
     菜单管理
     """
+    authentication_classes = [MyAuthentication]
+    permission_classes = [MyPermission]
     pagination_class = MenuPagination
-    permission_classes = []
     queryset = Menu.objects.all()
     serializer_class = menu_serializers.MenuSerializer
 

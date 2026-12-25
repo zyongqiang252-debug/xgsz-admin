@@ -7,7 +7,9 @@ import traceback
 
 from rest_framework.views import APIView
 
+from apps.k8s.scope import check_cluster_namespace_permission, is_privileged_admin
 from apps.workflow.models import TaskTemplate, TaskExecution, Pipeline, PipelineExecution
+from apps.workflow.validators import validate_non_negative_int, validate_stages, validate_steps
 from utils.authorization import MyAuthentication
 from utils.http_response import APIResponse
 from utils.permissions import MyPermission
@@ -57,24 +59,38 @@ class TaskTemplateView(APIView):
         return APIResponse(data=paginator.get_paginated_response([_tpl_dict(t) for t in page]).data)
 
     def post(self, request, *args, **kwargs):
-        name = request.data.get('name')
+        name = (request.data.get('name') or '').strip()
         if not name:
             return APIResponse(errcode=400, errmsg='缺少模板名称')
-        steps = request.data.get('steps')
-        if isinstance(steps, (list, dict)):
-            steps = json.dumps(steps, ensure_ascii=False)
         target = (request.data.get('target_type') or 'local').strip()
         if target not in ('local', 'k8s'):
             return APIResponse(errcode=400, errmsg='执行方式不合法：%s' % target)
+        cluster = (request.data.get('cluster') or 'kind').strip() or 'kind'
+        namespace = (request.data.get('namespace') or 'default').strip() or 'default'
+        if target == 'local':
+            if not is_privileged_admin(request.user):
+                return APIResponse(errcode=403, errmsg='仅超级管理员可创建本机执行任务模板')
+        else:
+            ok, errmsg, cluster, namespace = check_cluster_namespace_permission(
+                request.user, cluster, namespace, 'workflow'
+            )
+            if not ok:
+                return APIResponse(errcode=403 if '格式不合法' not in errmsg else 400, errmsg=errmsg)
+            cluster = cluster or 'kind'
+        try:
+            _, steps_json = validate_steps(request.data.get('steps'))
+            gpu = validate_non_negative_int(request.data.get('gpu'), 'gpu', min_v=0, max_v=64, default=0)
+        except ValueError as e:
+            return APIResponse(errcode=400, errmsg=str(e))
         t = TaskTemplate.objects.create(
-            name=name, description=request.data.get('description'), steps=steps or '[]',
+            name=name, description=request.data.get('description'), steps=steps_json,
             target_type=target,
-            cluster=(request.data.get('cluster') or 'kind').strip() or 'kind',
-            namespace=(request.data.get('namespace') or 'default').strip() or 'default',
+            cluster=cluster,
+            namespace=namespace,
             image=(request.data.get('image') or 'nginx:alpine').strip() or 'nginx:alpine',
             cpu=(request.data.get('cpu') or '500m').strip() or '500m',
             memory=(request.data.get('memory') or '256Mi').strip() or '256Mi',
-            gpu=int(request.data.get('gpu') or 0),
+            gpu=gpu,
         )
         return APIResponse(data=_tpl_dict(t))
 
@@ -95,8 +111,21 @@ class TaskExecutionView(APIView):
         template = TaskTemplate.objects.filter(id=template_id).first() if template_id else None
         if not template:
             return APIResponse(errcode=400, errmsg='模板不存在')
+        try:
+            validate_steps(template.steps)
+        except ValueError as e:
+            return APIResponse(errcode=400, errmsg='模板步骤配置不合法：%s' % str(e))
+        if (template.target_type or 'local') == 'local':
+            if not is_privileged_admin(request.user):
+                return APIResponse(errcode=403, errmsg='仅超级管理员可触发本机执行任务')
+        else:
+            ok, errmsg, _, _ = check_cluster_namespace_permission(
+                request.user, template.cluster or 'kind', template.namespace or 'default', 'workflow'
+            )
+            if not ok:
+                return APIResponse(errcode=403 if '格式不合法' not in errmsg else 400, errmsg=errmsg)
         e = TaskExecution.objects.create(template=template, name=name or ('执行-' + template.name),
-                                         triggered_by=getattr(request.user, 'name', None))
+                                         triggered_by=getattr(request.user, 'name', None) or getattr(request.user, 'username', None))
         try:
             from tasks.workflow import execute_task_template
             execute_task_template.delay(e.id)
@@ -134,13 +163,16 @@ class PipelineView(APIView):
         return APIResponse(data=paginator.get_paginated_response([_pipe_dict(p) for p in page]).data)
 
     def post(self, request, *args, **kwargs):
-        name = request.data.get('name')
+        if not is_privileged_admin(request.user):
+            return APIResponse(errcode=403, errmsg='仅超级管理员可创建流水线')
+        name = (request.data.get('name') or '').strip()
         if not name:
             return APIResponse(errcode=400, errmsg='缺少流水线名称')
-        stages = request.data.get('stages')
-        if isinstance(stages, (list, dict)):
-            stages = json.dumps(stages, ensure_ascii=False)
-        p = Pipeline.objects.create(name=name, description=request.data.get('description'), stages=stages or '[]')
+        try:
+            _, stages_json = validate_stages(request.data.get('stages'))
+        except ValueError as e:
+            return APIResponse(errcode=400, errmsg=str(e))
+        p = Pipeline.objects.create(name=name, description=request.data.get('description'), stages=stages_json)
         return APIResponse(data=_pipe_dict(p))
 
 
@@ -155,13 +187,19 @@ class PipelineExecutionView(APIView):
         return APIResponse(data=paginator.get_paginated_response([_pe_dict(e) for e in page]).data)
 
     def post(self, request, *args, **kwargs):
+        if not is_privileged_admin(request.user):
+            return APIResponse(errcode=403, errmsg='仅超级管理员可触发流水线')
         pipeline_id = request.data.get('pipeline_id')
         pipeline = Pipeline.objects.filter(id=pipeline_id).first() if pipeline_id else None
         if not pipeline:
             return APIResponse(errcode=400, errmsg='流水线不存在')
+        try:
+            validate_stages(pipeline.stages)
+        except ValueError as e:
+            return APIResponse(errcode=400, errmsg='流水线阶段配置不合法：%s' % str(e))
         version = request.data.get('version')
         pe = PipelineExecution.objects.create(pipeline=pipeline, name=request.data.get('name') or ('执行-' + pipeline.name),
-                                              version=version, triggered_by=getattr(request.user, 'name', None))
+                                              version=version, triggered_by=getattr(request.user, 'name', None) or getattr(request.user, 'username', None))
         try:
             from tasks.workflow import execute_pipeline
             execute_pipeline.delay(pe.id)

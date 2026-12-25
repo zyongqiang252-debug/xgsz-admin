@@ -8,7 +8,14 @@ from kubernetes import client
 from kubernetes.client.rest import ApiException
 from rest_framework.views import APIView
 
-from apps.k8s.models import InferenceTask
+from apps.k8s.models import InferenceTask, UserClusterScope
+from apps.k8s.scope import (
+    SYSTEM_NAMESPACES,
+    allowed_scopes_for_user,
+    check_cluster_namespace_permission,
+    is_privileged_admin,
+    normalize_target,
+)
 from apps.k8s.serializers.inference import InferenceTaskSerializer
 from apps.k8s import services
 from utils.authorization import MyAuthentication
@@ -97,9 +104,12 @@ def _check_capacity(task):
 
 def _task_qs_for(user):
     qs = InferenceTask.objects.all()
-    if getattr(user, 'is_superuser', False) or getattr(user, 'role', '') in ('superadmin', 'admin', 'lead'):
+    if is_privileged_admin(user) or getattr(user, 'role', '') == 'lead':
         return qs
-    return qs.filter(owner=getattr(user, 'name', '') or '')
+    uid = getattr(user, 'id', None)
+    if not uid:
+        return qs.none()
+    return qs.filter(owner_user_id=uid)
 
 
 def _submit(task, request):
@@ -133,7 +143,7 @@ def _submit(task, request):
         return False
 
 
-def _create_task_from_payload(data, user):
+def _create_task_from_payload(data, user, cluster_norm=None, namespace_norm=None):
     command = data.get('command')
     if isinstance(command, (list, dict)):
         command = json.dumps(command)
@@ -149,14 +159,18 @@ def _create_task_from_payload(data, user):
     task_type = (data.get('task_type') or 'SERVICE').upper()
     if task_type not in ('SERVICE', 'BATCH'):
         task_type = 'SERVICE'
-    owner = data.get('owner') or getattr(user, 'name', None)
-    if getattr(user, 'role', '') == 'engineer':
-        owner = getattr(user, 'name', None) or owner
+    if cluster_norm is None or namespace_norm is None:
+        cluster_norm, namespace_norm = normalize_target(data.get('cluster'), data.get('namespace'))
+    user_display = getattr(user, 'name', None) or getattr(user, 'username', None)
+    owner = data.get('owner') or user_display
+    if not is_privileged_admin(user):
+        owner = user_display or owner
+    owner_user = user if getattr(user, 'id', None) else None
     return InferenceTask.objects.create(
         name=(data.get('name') or '').strip(),
-        cluster=(data.get('cluster') or '').strip(),
+        cluster=cluster_norm,
         task_type=task_type,
-        namespace=data.get('namespace') or 'default',
+        namespace=namespace_norm,
         image=(data.get('image') or '').strip(),
         command=command,
         args=args,
@@ -171,6 +185,7 @@ def _create_task_from_payload(data, user):
         timeout_seconds=int(data.get('timeout_seconds', 3600) or 3600),
         image_pull_secret=(data.get('image_pull_secret') or '').strip() or None,
         owner=owner,
+        owner_user=owner_user,
         probe_port=(int(data.get('probe_port')) if data.get('probe_port') else None),
         probe_path=data.get('probe_path') or '/healthz',
     )
@@ -211,17 +226,29 @@ class InferenceTaskView(APIView):
             return APIResponse(errcode=4001, errmsg='任务名称不能为空')
         if not image:
             return APIResponse(errcode=4001, errmsg='镜像地址不能为空')
-        cluster = (data.get('cluster') or '').strip()
+        ok, errmsg, cluster, namespace = check_cluster_namespace_permission(
+            request.user, data.get('cluster'), data.get('namespace'), 'inference'
+        )
+        if not ok:
+            return APIResponse(errcode=403 if '格式不合法' not in errmsg else 400, errmsg=errmsg)
         # 集群必须可用，不再回退默认集群（空值仅兼容旧调用）
         if cluster:
             try:
                 core_v1(cluster).list_namespace(limit=1)
             except Exception as e:
                 return APIResponse(errcode=4090, errmsg='目标集群不可用（%s）：%s' % (cluster, str(e)[:160]))
-        task = _create_task_from_payload(data, request.user)
-        _submit(task, request)
+        task = _create_task_from_payload(data, request.user, cluster_norm=cluster, namespace_norm=namespace)
+        submitted = _submit(task, request)
         task.refresh_from_db()
-        return APIResponse(data=InferenceTaskSerializer(task).data)
+        payload = InferenceTaskSerializer(task).data
+        payload['submitted'] = bool(submitted)
+        if not submitted:
+            return APIResponse(
+                data=payload,
+                errcode=4091,
+                errmsg=task.error_msg or '任务记录已创建，但 K8s 下发失败',
+            )
+        return APIResponse(data=payload)
 
 
 class InferenceTaskDetailView(APIView):
@@ -248,6 +275,11 @@ class InferenceTaskStopView(APIView):
         task = _task_qs_for(request.user).filter(id=kwargs.get('pk')).first()
         if not task:
             return APIResponse(errcode=404, errmsg='任务不存在')
+        ok, errmsg, _, _ = check_cluster_namespace_permission(
+            request.user, task.cluster, task.namespace, 'inference'
+        )
+        if not ok:
+            return APIResponse(errcode=403, errmsg=errmsg)
         operator = getattr(request.user, 'name', None) or getattr(request.user, 'username', None)
         try:
             services.delete_resources(task)
@@ -310,11 +342,16 @@ class InferenceTaskRerunView(APIView):
         task = _task_qs_for(request.user).filter(id=kwargs.get('pk')).first()
         if not task:
             return APIResponse(errcode=404, errmsg='任务不存在')
+        ok, errmsg, cluster_norm, ns_norm = check_cluster_namespace_permission(
+            request.user, task.cluster, task.namespace, 'inference'
+        )
+        if not ok:
+            return APIResponse(errcode=403, errmsg=errmsg)
         data = {
             'name': (task.name + '-retry')[:120],
-            'cluster': task.cluster,
+            'cluster': cluster_norm,
             'task_type': task.task_type,
-            'namespace': task.namespace,
+            'namespace': ns_norm,
             'image': task.image,
             'command': task.command,
             'args': task.args,
@@ -331,10 +368,18 @@ class InferenceTaskRerunView(APIView):
             'probe_port': task.probe_port,
             'probe_path': task.probe_path,
         }
-        new_task = _create_task_from_payload(data, request.user)
-        _submit(new_task, request)
+        new_task = _create_task_from_payload(data, request.user, cluster_norm=cluster_norm, namespace_norm=ns_norm)
+        submitted = _submit(new_task, request)
         new_task.refresh_from_db()
-        return APIResponse(data=InferenceTaskSerializer(new_task).data)
+        payload = InferenceTaskSerializer(new_task).data
+        payload['submitted'] = bool(submitted)
+        if not submitted:
+            return APIResponse(
+                data=payload,
+                errcode=4091,
+                errmsg=new_task.error_msg or '任务记录已创建，但 K8s 下发失败',
+            )
+        return APIResponse(data=payload)
 
 
 class InferenceTaskRenameView(APIView):
@@ -401,8 +446,9 @@ class InferenceMetaView(APIView):
 
     def get(self, request, *args, **kwargs):
         import os
+        scope = allowed_scopes_for_user(request.user, 'inference')
         images = set()
-        namespaces = set()
+        k8s_namespaces = set()
         clusters = []
         base = os.getenv('KUBECONFIG_DIR', '/root/.kube/clusters')
         try:
@@ -411,29 +457,58 @@ class InferenceMetaView(APIView):
                     clusters.append(fn[:-5])
         except Exception:
             pass
-        try:
-            core = core_v1(None)
-            for n in core.list_namespace().items:
-                namespaces.add(n.metadata.name)
-            for p in core.list_pod_for_all_namespaces().items:
-                for c in (p.spec.containers or []):
-                    if c.image:
-                        images.add(c.image)
-        except Exception:
-            pass
+
+        if not scope['is_admin'] and not scope['all_clusters']:
+            if clusters:
+                clusters = [c for c in clusters if c in scope['clusters']]
+            else:
+                clusters = sorted(scope['clusters'])
+
+        has_any_access = scope['is_admin'] or scope['all_clusters'] or bool(scope['clusters'])
+        has_ns_access = scope['is_admin'] or scope['all_namespaces'] or bool(scope['namespaces'])
+
+        if has_any_access and has_ns_access:
+            try:
+                core = core_v1(None)
+                for n in core.list_namespace().items:
+                    k8s_namespaces.add(n.metadata.name)
+                for p in core.list_pod_for_all_namespaces().items:
+                    p_ns = getattr(p.metadata, 'namespace', '') or ''
+                    if not scope['is_admin']:
+                        if p_ns in SYSTEM_NAMESPACES:
+                            continue
+                        if not scope['all_namespaces'] and p_ns not in scope['namespaces']:
+                            continue
+                    for c in (p.spec.containers or []):
+                        if c.image:
+                            images.add(c.image)
+            except Exception:
+                pass
+
+        if scope['is_admin']:
+            namespaces = set(k8s_namespaces) or {'default'}
+        elif not has_any_access or not has_ns_access:
+            namespaces = set()
+        elif scope['all_namespaces']:
+            namespaces = {ns for ns in k8s_namespaces if ns not in SYSTEM_NAMESPACES} or {'default'}
+        else:
+            if k8s_namespaces:
+                namespaces = (k8s_namespaces & scope['namespaces']) - SYSTEM_NAMESPACES
+            else:
+                namespaces = set(scope['namespaces']) - SYSTEM_NAMESPACES
+
         task_names = []
         task_images = []
         try:
-            task_names = list(InferenceTask.objects.exclude(name__isnull=True).exclude(name='')
+            user_tasks = _task_qs_for(request.user)
+            task_names = list(user_tasks.exclude(name__isnull=True).exclude(name='')
                               .values_list('name', flat=True).distinct()[:300])
-            task_images = list(InferenceTask.objects.exclude(image__isnull=True).exclude(image='')
+            task_images = list(user_tasks.exclude(image__isnull=True).exclude(image='')
                                .values_list('image', flat=True).distinct()[:300])
         except Exception:
             pass
         for img in task_images:
             images.add(img)
-        if not namespaces:
-            namespaces = {'default'}
         return APIResponse(data={
             'namespaces': sorted(namespaces),
             'images': sorted(images),
@@ -441,3 +516,95 @@ class InferenceMetaView(APIView):
             'task_images': sorted(set(task_images)),
             'clusters': sorted(clusters),
         })
+
+
+class ClusterScopeView(APIView):
+    """超管专属：用户集群/命名空间授权管理"""
+    authentication_classes = [MyAuthentication]
+    permission_classes = [MyPermission]
+
+    @staticmethod
+    def _serialize(s):
+        return {
+            'id': s.id,
+            'user_id': s.user_id,
+            'username': getattr(s.user, 'username', ''),
+            'user_name': getattr(s.user, 'name', ''),
+            'cluster': s.cluster,
+            'namespace': s.namespace,
+            'allow_inference': s.allow_inference,
+            'allow_release': s.allow_release,
+            'allow_workflow': s.allow_workflow,
+            'created_at': s.created_at.strftime('%Y-%m-%d %H:%M:%S') if s.created_at else '',
+        }
+
+    def get(self, request, *args, **kwargs):
+        if not is_privileged_admin(request.user):
+            return APIResponse(errcode=403, errmsg='仅超级管理员可查看集群命名空间授权')
+        qs = UserClusterScope.objects.select_related('user').order_by('-id')
+        uid = request.query_params.get('user_id')
+        if uid:
+            qs = qs.filter(user_id=uid)
+        rows = [self._serialize(s) for s in qs]
+        return APIResponse(data={'results': rows, 'count': len(rows)})
+
+    def post(self, request, *args, **kwargs):
+        if not is_privileged_admin(request.user):
+            return APIResponse(errcode=403, errmsg='仅超级管理员可配置集群命名空间授权')
+        from apps.account.models import User
+        data = request.data
+        uid = data.get('user_id')
+        username = (data.get('username') or '').strip()
+        target_user = None
+        if uid:
+            target_user = User.objects.filter(id=uid).first()
+        elif username:
+            target_user = User.objects.filter(username=username).first()
+        if not target_user:
+            return APIResponse(errcode=404, errmsg='目标用户不存在')
+
+        cluster_norm = (data.get('cluster') or '*').strip() or '*'
+        raw_ns = (data.get('namespace') or '').strip()
+        if not raw_ns:
+            return APIResponse(errcode=400, errmsg='命名空间不能为空')
+        if raw_ns == '*':
+            ns_norm = '*'
+        else:
+            try:
+                _, ns_norm = normalize_target(cluster_norm, raw_ns)
+            except ValueError as e:
+                return APIResponse(errcode=400, errmsg=str(e))
+            if ns_norm in SYSTEM_NAMESPACES:
+                return APIResponse(errcode=400, errmsg='禁止授权系统命名空间：%s' % ns_norm)
+
+        scope, _ = UserClusterScope.objects.update_or_create(
+            user=target_user,
+            cluster=cluster_norm,
+            namespace=ns_norm,
+            defaults={
+                'allow_inference': bool(data.get('allow_inference', True)),
+                'allow_release': bool(data.get('allow_release', False)),
+                'allow_workflow': bool(data.get('allow_workflow', False)),
+            },
+        )
+        return APIResponse(data=self._serialize(scope))
+
+    def delete(self, request, *args, **kwargs):
+        if not is_privileged_admin(request.user):
+            return APIResponse(errcode=403, errmsg='仅超级管理员可删除集群命名空间授权')
+        sid = request.query_params.get('id') or request.data.get('id')
+        if sid:
+            deleted, _ = UserClusterScope.objects.filter(id=sid).delete()
+        else:
+            uid = request.query_params.get('user_id') or request.data.get('user_id')
+            cluster = (request.query_params.get('cluster') or request.data.get('cluster') or '').strip()
+            namespace = (request.query_params.get('namespace') or request.data.get('namespace') or '').strip()
+            if not (uid and namespace):
+                return APIResponse(errcode=400, errmsg='缺少授权记录 id 或 (user_id, namespace)')
+            qs = UserClusterScope.objects.filter(user_id=uid, namespace=namespace)
+            if cluster:
+                qs = qs.filter(cluster=cluster)
+            deleted, _ = qs.delete()
+        if not deleted:
+            return APIResponse(errcode=404, errmsg='授权记录不存在')
+        return APIResponse(data={'deleted': True})

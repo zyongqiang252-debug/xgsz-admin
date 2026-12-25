@@ -390,24 +390,40 @@ def compare(order):
     }
 
 
-def wait_for_rollout(order, dep, timeout=DEFAULT_TIMEOUT):
+def _replicas_value(order, default=1):
+    val = getattr(order, 'replicas', None)
+    return int(val) if val is not None else default
+
+
+def wait_for_rollout(order, dep, timeout=DEFAULT_TIMEOUT, expected_image=None,
+                     expected_op_id=None, min_generation=None):
     """等待滚动更新完成，并返回健康检查结果"""
     apps = _apps_api(order)
     ns = order.namespace or 'default'
     name = deployment_name(order)
-    target = int(order.replicas or 0)
+    target = _replicas_value(order, default=0)
     deadline = time.time() + max(int(timeout or DEFAULT_TIMEOUT), 5)
     last_summary = deployment_summary(dep)
+    aborted_msg = None
     while time.time() < deadline:
         try:
             dep = apps.read_namespaced_deployment(name=name, namespace=ns)
         except ApiException as e:
             raise ReleaseError('读取滚动状态失败：%s' % _api_message(e))
+        annotations = (getattr(dep.metadata, 'annotations', None) or {}) if dep and dep.metadata else {}
+        cur_op_id = annotations.get('xgsz.io/op-id') or ''
+        if expected_op_id and cur_op_id and cur_op_id != expected_op_id:
+            aborted_msg = '检测到目标 Deployment 已被其他发布操作修改，中止等待'
+            last_summary = deployment_summary(dep)
+            break
         summary = deployment_summary(dep)
         last_summary = summary
-        if target > 0 and summary['observed_generation'] >= summary['generation'] and summary['healthy']:
+        req_gen = max(summary['generation'], int(min_generation or 0))
+        gen_ok = summary['observed_generation'] >= req_gen
+        img_ok = (not expected_image) or (summary['image'] == expected_image)
+        if target > 0 and gen_ok and img_ok and summary['healthy']:
             break
-        if target == 0 and summary['observed_generation'] >= summary['generation']:
+        if target == 0 and gen_ok and img_ok and summary['available_replicas'] == 0 and summary['ready_replicas'] == 0:
             break
         # 明确失败：进度超时
         if any(c['type'] == 'Progressing' and c['status'] == 'False'
@@ -416,15 +432,22 @@ def wait_for_rollout(order, dep, timeout=DEFAULT_TIMEOUT):
         time.sleep(2)
     pods = list_pods(order, dep)
     summary = last_summary
-    healthy = bool(summary.get('healthy'))
-    if target > 0 and not healthy:
-        message = '滚动更新未在 %d 秒内达到 Ready（%d/%d）' % (
-            int(timeout or DEFAULT_TIMEOUT), summary.get('ready_replicas', 0), target)
-    elif target == 0:
-        healthy = True
-        message = '副本数已缩容至 0'
+    req_gen = max(summary.get('generation', 0), int(min_generation or 0))
+    gen_ok = summary.get('observed_generation', 0) >= req_gen
+    img_ok = (not expected_image) or (summary.get('image') == expected_image)
+    if aborted_msg:
+        healthy = False
+        message = aborted_msg
+    elif target > 0:
+        healthy = bool(summary.get('healthy')) and gen_ok and img_ok
+        if not healthy:
+            message = '滚动更新未在 %d 秒内达到 Ready（%d/%d）' % (
+                int(timeout or DEFAULT_TIMEOUT), summary.get('ready_replicas', 0), target)
+        else:
+            message = '滚动更新完成，所有副本已就绪'
     else:
-        message = '滚动更新完成，所有副本已就绪'
+        healthy = gen_ok and img_ok and summary.get('available_replicas', 0) == 0 and summary.get('ready_replicas', 0) == 0
+        message = '副本数已缩容至 0' if healthy else '副本数尚未完全缩容至 0'
     detail = {
         'healthy': healthy,
         'message': message,
@@ -445,11 +468,13 @@ def _build_deployment(order):
     name = deployment_name(order)
     ns = order.namespace or 'default'
     container_name = safe_name(order.app_name, 'app')
+    op_id = getattr(order, 'active_op_id', '') or ''
     annotations = {
         'xgsz.io/release-no': order.release_no,
         'xgsz.io/release-version': order.version or '',
         'xgsz.io/release-image': order.image,
         'xgsz.io/managed-by': 'xgsz-admin',
+        'xgsz.io/op-id': op_id,
     }
     return {
         'apiVersion': 'apps/v1',
@@ -461,7 +486,7 @@ def _build_deployment(order):
             'annotations': annotations,
         },
         'spec': {
-            'replicas': int(order.replicas or 1),
+            'replicas': _replicas_value(order, default=1),
             'selector': {'matchLabels': {'app': name}},
             'strategy': {
                 'type': 'RollingUpdate',
@@ -498,18 +523,35 @@ def rollout(order, timeout=DEFAULT_TIMEOUT):
     name = deployment_name(order)
     apps = _apps_api(order)
     dep = read_deployment(order) if info['exists'] else None
+    op_id = getattr(order, 'active_op_id', '') or ''
 
     changed = info['changed']
     previous_image = info['current_image'] or None
     previous_replicas = int(info['current_replicas'] or 0) if info['exists'] else None
 
+    # 下发前提前持久化回滚基线（不覆盖已有的最早基线）
+    if getattr(order, 'pk', None):
+        dirty_fields = []
+        if previous_image and not getattr(order, 'previous_image', None):
+            order.previous_image = previous_image
+            dirty_fields.append('previous_image')
+        if previous_replicas is not None and getattr(order, 'previous_replicas', None) is None:
+            order.previous_replicas = previous_replicas
+            dirty_fields.append('previous_replicas')
+        if not getattr(order, 'k8s_deployment', None):
+            order.k8s_deployment = name
+            dirty_fields.append('k8s_deployment')
+        if dirty_fields:
+            order.save(update_fields=dirty_fields)
+
+    desired_replicas = _replicas_value(order, default=1)
     if dep is None:
         body = _build_deployment(order)
         try:
             apps.create_namespaced_deployment(namespace=ns, body=body)
         except ApiException as e:
             raise ReleaseError('创建 Deployment 失败：%s' % _api_message(e))
-    elif changed or int(order.replicas or 0) != int(dep.spec.replicas or 0):
+    elif changed or desired_replicas != int(dep.spec.replicas or 0):
         container = _container_of(dep)
         container_name = container.name if container else safe_name(order.app_name, 'app')
         patch = {
@@ -519,10 +561,11 @@ def rollout(order, timeout=DEFAULT_TIMEOUT):
                     'xgsz.io/release-version': order.version or '',
                     'xgsz.io/release-image': order.image,
                     'xgsz.io/release-previous-image': previous_image or '',
+                    'xgsz.io/op-id': op_id,
                 },
             },
             'spec': {
-                'replicas': int(order.replicas or 1),
+                'replicas': desired_replicas,
                 'strategy': {
                     'type': 'RollingUpdate',
                     'rollingUpdate': {'maxSurge': MAX_SURGE, 'maxUnavailable': MAX_UNAVAILABLE},
@@ -532,6 +575,7 @@ def rollout(order, timeout=DEFAULT_TIMEOUT):
                         'annotations': {
                             'xgsz.io/release-no': order.release_no,
                             'xgsz.io/release-image': order.image,
+                            'xgsz.io/op-id': op_id,
                             'xgsz.io/rollout-at': str(int(time.time())),
                         },
                     },
@@ -543,13 +587,25 @@ def rollout(order, timeout=DEFAULT_TIMEOUT):
             apps.patch_namespaced_deployment(name=name, namespace=ns, body=patch)
         except ApiException as e:
             raise ReleaseError('更新 Deployment 失败：%s' % _api_message(e))
-        # patch 后重新读取，拿到新 generation
-        dep = read_deployment(order)
+    elif op_id:
+        try:
+            apps.patch_namespaced_deployment(
+                name=name, namespace=ns,
+                body={'metadata': {'annotations': {'xgsz.io/op-id': op_id}}},
+            )
+        except ApiException as e:
+            raise ReleaseError('更新 Deployment 操作标识失败：%s' % _api_message(e))
 
     dep = read_deployment(order)
     if dep is None:
         raise ReleaseError('Deployment 下发后未找到，请检查命名空间/权限')
-    health = wait_for_rollout(order, dep, timeout=timeout)
+    min_gen = int(getattr(dep.metadata, 'generation', 0) or 0)
+    health = wait_for_rollout(
+        order, dep, timeout=timeout,
+        expected_image=order.image,
+        expected_op_id=op_id or None,
+        min_generation=min_gen,
+    )
     health['comparison'] = info
     health['deployment_name'] = name
     health['namespace_info'] = namespace_info
@@ -570,18 +626,30 @@ def rollback(order, timeout=DEFAULT_TIMEOUT):
     dep = read_deployment(order)
     if dep is None:
         raise ReleaseError('目标 Deployment 不存在，无法回滚')
+    op_id = getattr(order, 'active_op_id', '') or ''
     previous_image = order.previous_image
     if previous_image:
         container = _container_of(dep)
         container_name = container.name if container else safe_name(order.app_name, 'app')
-        replicas = int(order.previous_replicas or dep.spec.replicas or 1)
+        if order.previous_replicas is not None:
+            replicas = int(order.previous_replicas)
+        elif dep.spec.replicas is not None:
+            replicas = int(dep.spec.replicas)
+        else:
+            replicas = 1
         patch = {
-            'metadata': {'annotations': {'xgsz.io/rollback-from': order.image,
-                                          'xgsz.io/rollback-at': str(int(time.time()))}},
+            'metadata': {'annotations': {
+                'xgsz.io/rollback-from': order.image,
+                'xgsz.io/rollback-at': str(int(time.time())),
+                'xgsz.io/op-id': op_id,
+            }},
             'spec': {
                 'replicas': replicas,
                 'template': {
-                    'metadata': {'annotations': {'xgsz.io/rollback-at': str(int(time.time()))}},
+                    'metadata': {'annotations': {
+                        'xgsz.io/rollback-at': str(int(time.time())),
+                        'xgsz.io/op-id': op_id,
+                    }},
                     'spec': {'containers': [{'name': container_name, 'image': previous_image}]},
                 },
             },
@@ -591,19 +659,35 @@ def rollback(order, timeout=DEFAULT_TIMEOUT):
         except ApiException as e:
             raise ReleaseError('回滚 Deployment 失败：%s' % _api_message(e))
         dep = read_deployment(order)
-        health = wait_for_rollout(order, dep, timeout=timeout)
+        min_gen = int(getattr(dep.metadata, 'generation', 0) or 0) if dep else 0
+        health = wait_for_rollout(
+            order, dep, timeout=timeout,
+            expected_image=previous_image,
+            expected_op_id=op_id or None,
+            min_generation=min_gen,
+        )
         health['mode'] = 'restore_image'
         health['rolled_back_image'] = previous_image
         if health.get('healthy'):
             health['message'] = '已回滚到上一版本镜像 %s，副本已就绪' % previous_image
     else:
         try:
-            apps.patch_namespaced_deployment(name=name, namespace=ns,
-                                             body={'spec': {'replicas': 0}})
+            apps.patch_namespaced_deployment(
+                name=name, namespace=ns,
+                body={
+                    'metadata': {'annotations': {'xgsz.io/op-id': op_id}},
+                    'spec': {'replicas': 0},
+                },
+            )
         except ApiException as e:
             raise ReleaseError('缩容失败：%s' % _api_message(e))
         dep = read_deployment(order)
-        health = wait_for_rollout(order, dep, timeout=timeout)
+        min_gen = int(getattr(dep.metadata, 'generation', 0) or 0) if dep else 0
+        health = wait_for_rollout(
+            order, dep, timeout=timeout,
+            expected_op_id=op_id or None,
+            min_generation=min_gen,
+        )
         health['mode'] = 'scale_to_zero'
         health['message'] = '没有上一版本镜像记录，已将副本数缩容到 0'
     health['duration_ms'] = int((time.time() - started) * 1000)
@@ -673,10 +757,14 @@ def restart(order, timeout=60):
     if dep is None:
         raise ReleaseError('目标 Deployment 不存在，无法重启（先发布一次）')
     ts = _now().strftime('%Y-%m-%dT%H:%M:%SZ')
+    op_id = getattr(order, 'active_op_id', '') or ''
     try:
         _apps_api(order).patch_namespaced_deployment(
             name=name, namespace=ns,
-            body={'spec': {'template': {'metadata': {'annotations': {'xgsz.io/restartedAt': ts}}}}},
+            body={
+                'metadata': {'annotations': {'xgsz.io/op-id': op_id}},
+                'spec': {'template': {'metadata': {'annotations': {'xgsz.io/restartedAt': ts, 'xgsz.io/op-id': op_id}}}},
+            },
         )
     except ApiException as e:
         raise ReleaseError('重启失败：%s' % _api_message(e))
@@ -689,6 +777,15 @@ def restart(order, timeout=60):
             cur = _apps_api(order).read_namespaced_deployment(name=name, namespace=ns)
         except ApiException:
             break
+        annotations = (getattr(cur.metadata, 'annotations', None) or {}) if cur and cur.metadata else {}
+        cur_op_id = annotations.get('xgsz.io/op-id') or ''
+        if op_id and cur_op_id and cur_op_id != op_id:
+            return {
+                'deployment': name, 'namespace': ns, 'restarted_at': ts,
+                'healthy': False,
+                'ready': 0, 'replicas': 0,
+                'message': '检测到目标 Deployment 已被其他发布操作修改，中止等待',
+            }
         summary = deployment_summary(cur)
         if summary['observed_generation'] >= summary['generation'] and summary['healthy']:
             healthy = True

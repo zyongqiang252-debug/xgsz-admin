@@ -21,7 +21,7 @@ from rest_framework.permissions import BasePermission
 from rest_framework.exceptions import PermissionDenied
 from django.urls import URLPattern
 
-from utils.jwt_token import parse_payload
+from apps.rbac.models import Role
 
 logger = logging.getLogger('default')
 
@@ -50,26 +50,26 @@ class MyPermission(BasePermission):
         # 超级管理员拥有全部权限
         if getattr(request.user, 'is_superuser', False):
             return True
-        try:
-            token = request.auth
-            if token is None:
-                token = request.META.get('HTTP_AUTHORIZATION', '').split()[1]
-            result = parse_payload(token)
-            paths = []
-            permissions = result['data'].get('permissions', {})
-            for key in permissions.keys():
-                paths.append(key)
-        except Exception:
-            import traceback
-            logger.error('权限认证失败: %s' % str(traceback.format_exc()))
-            raise PermissionDenied('权限认证失败')
+        if not request.user or not getattr(request.user, 'is_authenticated', False):
+            return False
 
-        for path in paths:
-            tmp = path
-            path = '^{}$'.format(path)
-            flag = re.match(path, url)
-            if flag:
-                if method in permissions[tmp] or '*' in permissions[tmp]:
+        rows = Role.objects.filter(user__id=request.user.id).values(
+            'permissions__path', 'permissions__method'
+        )
+        permissions = {}
+        for row in rows:
+            perm_path = row.get('permissions__path')
+            perm_method = row.get('permissions__method')
+            if perm_path is None:
+                continue
+            permissions.setdefault(perm_path, set())
+            if perm_method:
+                permissions[perm_path].add(perm_method)
+
+        for path, methods in permissions.items():
+            pattern = '^{}$'.format(path)
+            if re.match(pattern, url):
+                if method in methods or '*' in methods:
                     return True
         logger.warning('用户无权限访问url：%s' % url)
         return False

@@ -21,19 +21,16 @@ import time
 import logging
 from urllib import parse
 from hashlib import sha256
-from collections import defaultdict
 
 from django.contrib.auth.hashers import make_password
 from rest_framework.response import Response
-from rest_framework_jwt.settings import api_settings
 from rest_framework.views import APIView
 from decouple import config
 
 from apps.account.models import User
 from utils.http_response import APIResponse
-from utils.jwt_token import create_token
+from utils.jwt_token import issue_user_token
 from utils.http_requests import RequestResult
-from apps.rbac.models import Role
 logger = logging.getLogger('default')
 
 
@@ -160,21 +157,12 @@ class DingCallBack(APIView):
             email = str(user_info_data.get('email')).split('@')
             if user_info_data.get('email') and email[-1] == dingding_login_email_suffix:
                 user_obj = User.objects.filter(email=user_info_data['email']).first()
-                # 用户存在且为激活状态, 直接返回token
-                if user_obj and user_obj.is_active:
-                    permissions_list = Role.objects.filter(user__user_id=user_obj.user_id).all().values(
-                        'permissions__method', 'permissions__path'
-                    )
-                    permissions = defaultdict(list)
-                    for i in permissions_list:
-                        permissions[i.get('permissions__path')].append(i.get('permissions__method'))
-                    for key in permissions.keys():
-                        permissions[key] = list(set(permissions[key]))
+                if user_obj:
+                    if not user_obj.is_active:
+                        return APIResponse(errcode=403, errmsg='账号已被禁用', request_id=request_id)
                     pk = user_obj.user_id
-                    from django.utils import timezone
-                    # 登录成功,创建token
-                    token = create_token({'username': user_obj.username, 'permissions': permissions}, 1440)
-                    logger.info('%s用户登录成功， token: %s' % (str(user_obj.name), str(token)))
+                    token = issue_user_token(user_obj, 1440)
+                    logger.info('%s用户登录成功' % str(user_obj.name))
                     return APIResponse(data={
                         "token": token,
                         "name": user_obj.name,
@@ -197,13 +185,10 @@ class DingCallBack(APIView):
                         user_data['hire_date'] = hire_date
 
                         User.objects.update_or_create(**user_data, )
-                        query_user = User.objects.filter(user_id=user_info_data['userid'])
-                        if query_user.exists():
+                        new_user = User.objects.filter(user_id=user_info_data['userid']).first()
+                        if new_user:
                             logger.info('已创建钉钉账号')
-                            jwt_payload_handler = api_settings.JWT_PAYLOAD_HANDLER
-                            jwt_encode_handler = api_settings.JWT_ENCODE_HANDLER
-                            payload = jwt_payload_handler(query_user.first())
-                            token = jwt_encode_handler(payload)
+                            token = issue_user_token(new_user, 1440)
                             return APIResponse(data={
                                 "token": token,
                                 "name": user_data['name'],

@@ -4,16 +4,19 @@
 import json
 import logging
 import traceback
-from datetime import date
+import uuid
+from datetime import date, timedelta
 
 import requests
+from django.db import IntegrityError, transaction
 from django.db.models import Sum
 from rest_framework.views import APIView
 
 from apps.cmdb.models import Server, GPUNode, K8sCluster, NetworkSwitch, OpticalModule
 from apps.k8s.models import InferenceTask
+from apps.k8s.scope import check_cluster_namespace_permission, is_privileged_admin
 from apps.workflow.models import TaskExecution, PipelineExecution
-from apps.ops.models import InspectionRecord, AuditLog, OpsLog, ReleaseOrder
+from apps.ops.models import InspectionRecord, AuditLog, OpsLog, ReleaseOrder, WorkloadReleaseLock
 from apps.ops import k8s_release
 from utils.authorization import MyAuthentication
 from utils.http_response import APIResponse
@@ -404,19 +407,91 @@ def _release_dict(r, with_health_detail=True):
 
 
 def _is_full_scope(user):
-    return bool(getattr(user, 'is_superuser', False)) or getattr(user, 'role', '') in ('superadmin', 'admin')
+    return is_privileged_admin(user)
 
 
 def visible_release_qs(user, qs):
     """按角色做数据范围过滤：超级管理员全部；交付主管本组；交付工程师仅自己创建的"""
     if _is_full_scope(user):
         return qs
+    uid = getattr(user, 'id', None)
+    if not uid:
+        return qs.none()
     role = getattr(user, 'role', '')
-    if role == 'lead' and getattr(user, 'department', ''):
-        from apps.account.models import User as AccountUser
-        names = list(AccountUser.objects.filter(department=user.department).values_list('name', flat=True))
-        return qs.filter(creator__in=names)
-    return qs.filter(creator=getattr(user, 'name', '') or '')
+    dept = (getattr(user, 'department', '') or '').strip()
+    if role == 'lead' and dept:
+        return qs.filter(creator_user__department=dept)
+    return qs.filter(creator_user_id=uid)
+
+
+def _acquire_workload_lock(order, action, who, allowed_statuses, ttl_seconds=600):
+    """在目标 (cluster, namespace, deployment) 维度获取互斥发布锁，并支持过期锁自动恢复"""
+    from django.utils import timezone
+
+    cluster = (order.cluster or 'kind').strip() or 'kind'
+    namespace = (order.namespace or 'default').strip() or 'default'
+    dep_name = k8s_release.deployment_name(order)
+    now = timezone.now()
+
+    existing = WorkloadReleaseLock.objects.filter(
+        cluster=cluster, namespace=namespace, deployment=dep_name
+    ).first()
+    if existing and existing.expires_at <= now:
+        expired_op_id = existing.op_id
+        stale_detail = json.dumps({
+            'ok': False,
+            'healthy': False,
+            'message': '发布锁已超时（op_id=%s），系统自动恢复为失败并释放锁' % expired_op_id,
+            'pods': [],
+            'deployment': {},
+            'duration_ms': 0,
+        }, ensure_ascii=False)
+        with transaction.atomic():
+            ReleaseOrder.objects.filter(
+                id=existing.release_order_id,
+                status='RELEASING',
+                active_op_id=expired_op_id,
+            ).update(
+                status='FAILED',
+                health_status='UNHEALTHY',
+                health_detail=stale_detail,
+                active_op_id=None,
+            )
+            ReleaseOrder.objects.filter(
+                id=existing.release_order_id,
+                active_op_id=expired_op_id,
+            ).update(active_op_id=None)
+            WorkloadReleaseLock.objects.filter(op_id=expired_op_id).delete()
+
+    op_id = uuid.uuid4().hex
+    expires_at = now + timedelta(seconds=ttl_seconds)
+    try:
+        with transaction.atomic():
+            update_kwargs = {'active_op_id': op_id, 'health_status': 'DEPLOYING'}
+            if action == 'execute':
+                update_kwargs['status'] = 'RELEASING'
+                update_kwargs['executed_by'] = who
+            updated = ReleaseOrder.objects.filter(
+                id=order.id,
+                status__in=allowed_statuses,
+                active_op_id__isnull=True,
+            ).update(**update_kwargs)
+            if updated == 0:
+                return None, '当前发布单已有进行中的操作或状态已变更，请刷新后重试'
+            WorkloadReleaseLock.objects.create(
+                cluster=cluster,
+                namespace=namespace,
+                deployment=dep_name,
+                release_order=order,
+                op_id=op_id,
+                action=action,
+                locked_by=who,
+                expires_at=expires_at,
+            )
+    except IntegrityError:
+        return None, '目标工作负载已有进行中的发布操作，请稍后再试'
+    order.refresh_from_db()
+    return op_id, ''
 
 
 class ReleaseOrderView(APIView):
@@ -454,23 +529,30 @@ class ReleaseOrderView(APIView):
         image = (data.get('image') or '').strip()
         if not app_name or not image:
             return APIResponse(errcode=400, errmsg='应用名和镜像不能为空')
+        ok, errmsg, cluster_norm, ns_norm = check_cluster_namespace_permission(
+            request.user, data.get('cluster') or 'kind', data.get('namespace') or 'default', 'release'
+        )
+        if not ok:
+            return APIResponse(errcode=403 if '格式不合法' not in errmsg else 400, errmsg=errmsg)
         try:
-            replicas = int(data.get('replicas') or 1)
+            raw_rep = data.get('replicas')
+            replicas = int(1 if raw_rep is None or raw_rep == '' else raw_rep)
         except Exception:
             return APIResponse(errcode=400, errmsg='副本数必须是整数')
         if replicas < 0:
             return APIResponse(errcode=400, errmsg='副本数不能为负数')
         # 同一秒内多次创建时用自增 id 兜底，避免发布单号冲突
         no = 'REL%s%03d' % (time.strftime('%Y%m%d%H%M%S'), ReleaseOrder.objects.count() % 1000)
-        who = getattr(getattr(request, 'user', None), 'name', None) or 'admin'
+        who = getattr(getattr(request, 'user', None), 'name', None) or getattr(getattr(request, 'user', None), 'username', None) or 'admin'
+        creator_user = request.user if getattr(request.user, 'id', None) else None
         while ReleaseOrder.objects.filter(release_no=no).exists():
             no = 'REL%s%03d' % (time.strftime('%Y%m%d%H%M%S'), ReleaseOrder.objects.count() % 1000)
             time.sleep(0.05)
         r = ReleaseOrder.objects.create(
             release_no=no, app_name=app_name, env=data.get('env', 'test'),
-            namespace=data.get('namespace', 'default'), cluster=data.get('cluster', 'kind'),
+            namespace=ns_norm, cluster=cluster_norm or 'kind',
             image=image, version=data.get('version'), replicas=replicas,
-            reason=data.get('reason'), creator=who,
+            reason=data.get('reason'), creator=who, creator_user=creator_user,
             k8s_deployment=k8s_release.safe_name(app_name, 'app'),
         )
         record_audit(who, 'release', resource='发布单 %s' % r.release_no,
@@ -487,6 +569,9 @@ class ReleaseOrderDetailView(APIView):
         r = visible_release_qs(request.user, ReleaseOrder.objects.all()).filter(id=pk).first()
         if not r:
             return APIResponse(errcode=404, errmsg='发布单不存在')
+        ok, errmsg, _, _ = check_cluster_namespace_permission(request.user, r.cluster, r.namespace, 'release')
+        if not ok:
+            return APIResponse(errcode=403, errmsg=errmsg)
         data = _release_dict(r)
         try:
             data['live'] = k8s_release.state(r)
@@ -509,6 +594,9 @@ class ReleaseOrderCompareView(APIView):
         r = visible_release_qs(request.user, ReleaseOrder.objects.all()).filter(id=pk).first()
         if not r:
             return APIResponse(errcode=404, errmsg='发布单不存在')
+        ok, errmsg, _, _ = check_cluster_namespace_permission(request.user, r.cluster, r.namespace, 'release')
+        if not ok:
+            return APIResponse(errcode=403, errmsg=errmsg)
         try:
             return APIResponse(data=k8s_release.compare(r))
         except k8s_release.ReleaseError as e:
@@ -527,6 +615,9 @@ class ReleaseOrderLogsView(APIView):
         r = visible_release_qs(request.user, ReleaseOrder.objects.all()).filter(id=pk).first()
         if not r:
             return APIResponse(errcode=404, errmsg='发布单不存在')
+        ok, errmsg, _, _ = check_cluster_namespace_permission(request.user, r.cluster, r.namespace, 'release')
+        if not ok:
+            return APIResponse(errcode=403, errmsg=errmsg)
         try:
             tail = int(request.query_params.get('tail') or 200)
         except Exception:
@@ -556,137 +647,204 @@ class ReleaseOrderActionView(APIView):
         r = visible_release_qs(request.user, ReleaseOrder.objects.all()).filter(id=pk).first()
         if not r:
             return APIResponse(errcode=404, errmsg='发布单不存在')
-        who = getattr(getattr(request, 'user', None), 'name', None) or 'admin'
+        ok, errmsg, _, _ = check_cluster_namespace_permission(request.user, r.cluster, r.namespace, 'release')
+        if not ok:
+            return APIResponse(errcode=403, errmsg=errmsg)
+        who = getattr(getattr(request, 'user', None), 'name', None) or getattr(getattr(request, 'user', None), 'username', None) or 'admin'
         role = getattr(request.user, 'role', '')
         if action in ('approve', 'reject') and not _is_full_scope(request.user) and role != 'lead':
             return APIResponse(errcode=403, errmsg='只有交付主管 / 超级管理员可以审批发布单')
         if action == 'approve':
-            if r.status != 'PENDING':
+            remark = request.data.get('remark', '')
+            updated = ReleaseOrder.objects.filter(id=r.id, status='PENDING').update(
+                status='APPROVED', approver=who, approved_at=timezone.now(), approver_remark=remark
+            )
+            if updated == 0:
                 return APIResponse(errcode=400, errmsg='只有待审批的发布单可以审批')
-            r.status = 'APPROVED'
-            r.approver = who
-            r.approved_at = timezone.now()
-            r.approver_remark = request.data.get('remark', '')
-            r.save()
+            r.refresh_from_db()
             record_audit(who, 'release', resource='发布单 %s' % r.release_no,
                          detail='审批通过', request=request)
             record_ops_log('INFO', 'workflow', '发布单 %s 审批通过' % r.release_no,
                            detail='应用：%s，镜像：%s' % (r.app_name, r.image), operator=who)
             return APIResponse(data=_release_dict(r, with_health_detail=False))
         if action == 'reject':
-            if r.status != 'PENDING':
+            remark = request.data.get('remark', '')
+            updated = ReleaseOrder.objects.filter(id=r.id, status='PENDING').update(
+                status='REJECTED', approver=who, approver_remark=remark
+            )
+            if updated == 0:
                 return APIResponse(errcode=400, errmsg='只有待审批的发布单可以拒绝')
-            r.status = 'REJECTED'
-            r.approver = who
-            r.approver_remark = request.data.get('remark', '')
-            r.save()
+            r.refresh_from_db()
             record_audit(who, 'release', resource='发布单 %s' % r.release_no,
                          detail='审批拒绝：%s' % (r.approver_remark or ''), request=request)
             record_ops_log('WARN', 'workflow', '发布单 %s 审批拒绝' % r.release_no,
                            detail=r.approver_remark, operator=who)
             return APIResponse(data=_release_dict(r, with_health_detail=False))
         if action == 'execute':
-            if r.status not in ('APPROVED', 'FAILED', 'ROLLED_BACK'):
+            allowed_statuses = ('APPROVED', 'FAILED', 'ROLLED_BACK')
+            if r.status not in allowed_statuses:
                 return APIResponse(errcode=400, errmsg='只有已审批、发布失败或已回滚的发布单可以发布（当前：%s）'
                                    % RELEASE_STATUS_LABEL.get(r.status, r.status))
             old_status = r.status
-            r.status = 'RELEASING'
-            r.health_status = 'DEPLOYING'
-            r.executed_by = who
-            r.save()
+            op_id, lock_err = _acquire_workload_lock(r, 'execute', who, allowed_statuses)
+            if not op_id:
+                return APIResponse(errcode=409, errmsg=lock_err)
+            finalized = False
             try:
-                health = k8s_release.rollout(r)
-            except k8s_release.ReleaseError as e:
-                health = {'ok': False, 'healthy': False, 'message': str(e), 'pods': [],
-                          'deployment': {}, 'comparison': {}, 'duration_ms': 0}
-            except Exception as e:
-                logger.error('发布执行异常: %s' % traceback.format_exc())
-                health = {'ok': False, 'healthy': False, 'message': '发布执行异常：%s' % str(e)[:200],
-                          'pods': [], 'deployment': {}, 'comparison': {}, 'duration_ms': 0}
-            # 重试失败单时保留最早的上一版本，避免把“本次目标镜像”覆盖成回滚目标
-            if health.get('previous_image'):
-                if not (old_status == 'FAILED' and r.previous_image):
-                    r.previous_image = health['previous_image']
-            if health.get('previous_replicas') is not None:
-                if not (old_status == 'FAILED' and r.previous_replicas is not None):
-                    r.previous_replicas = health['previous_replicas']
-            r.k8s_deployment = health.get('deployment_name') or k8s_release.deployment_name(r)
-            r.health_status = 'HEALTHY' if health.get('ok') else 'UNHEALTHY'
-            r.status = 'RELEASED' if health.get('ok') else 'FAILED'
-            r.released_at = timezone.now()
-            r.duration_ms = health.get('duration_ms') or 0
-            r.health_detail = json.dumps(health, ensure_ascii=False, default=str)
-            r.save()
-            msg = health.get('message') or ('发布成功' if r.status == 'RELEASED' else '发布失败')
-            level = 'INFO' if r.status == 'RELEASED' else 'ERROR'
-            action_label = '重新发布' if old_status in ('FAILED', 'ROLLED_BACK') else '发布'
-            result_label = action_label + ('成功' if r.status == 'RELEASED' else '失败')
-            record_audit(who, 'release', resource='发布单 %s' % r.release_no,
-                         detail='%s：%s' % (result_label, msg), request=request)
-            record_ops_log(level, 'workflow', '发布单 %s %s' % (r.release_no, result_label),
-                           detail='应用：%s，镜像：%s，%s' % (r.app_name, r.image, msg), operator=who)
-            return APIResponse(data={
-                'id': r.id, 'status': r.status, 'health_status': r.health_status,
-                'ok': bool(health.get('ok')), 'message': msg,
-                'comparison': health.get('comparison') or {}, 'health': health,
-            }, errcode=0 if r.status == 'RELEASED' else 5002,
-                errmsg=None if r.status == 'RELEASED' else msg)
+                try:
+                    health = k8s_release.rollout(r)
+                except k8s_release.ReleaseError as e:
+                    health = {'ok': False, 'healthy': False, 'message': str(e), 'pods': [],
+                              'deployment': {}, 'comparison': {}, 'duration_ms': 0}
+                except Exception as e:
+                    logger.error('发布执行异常: %s' % traceback.format_exc())
+                    health = {'ok': False, 'healthy': False, 'message': '发布执行异常：%s' % str(e)[:200],
+                              'pods': [], 'deployment': {}, 'comparison': {}, 'duration_ms': 0}
+                r.refresh_from_db()
+                # 重试失败单时保留最早的上一版本，避免把“本次目标镜像”覆盖成回滚目标
+                prev_img = r.previous_image
+                if health.get('previous_image') and not (old_status == 'FAILED' and prev_img):
+                    prev_img = health['previous_image']
+                prev_rep = r.previous_replicas
+                if health.get('previous_replicas') is not None and not (old_status == 'FAILED' and prev_rep is not None):
+                    prev_rep = health['previous_replicas']
+                dep_name = health.get('deployment_name') or k8s_release.deployment_name(r)
+                new_health_status = 'HEALTHY' if health.get('ok') else 'UNHEALTHY'
+                new_status = 'RELEASED' if health.get('ok') else 'FAILED'
+                rows = ReleaseOrder.objects.filter(id=r.id, active_op_id=op_id).update(
+                    previous_image=prev_img,
+                    previous_replicas=prev_rep,
+                    k8s_deployment=dep_name,
+                    health_status=new_health_status,
+                    status=new_status,
+                    released_at=timezone.now(),
+                    duration_ms=health.get('duration_ms') or 0,
+                    health_detail=json.dumps(health, ensure_ascii=False, default=str),
+                    active_op_id=None,
+                )
+                finalized = True
+                if rows == 0:
+                    return APIResponse(errcode=409, errmsg='发布操作已被后续操作或超时恢复接管，当前写回已忽略')
+                r.refresh_from_db()
+                msg = health.get('message') or ('发布成功' if r.status == 'RELEASED' else '发布失败')
+                level = 'INFO' if r.status == 'RELEASED' else 'ERROR'
+                action_label = '重新发布' if old_status in ('FAILED', 'ROLLED_BACK') else '发布'
+                result_label = action_label + ('成功' if r.status == 'RELEASED' else '失败')
+                record_audit(who, 'release', resource='发布单 %s' % r.release_no,
+                             detail='%s：%s' % (result_label, msg), request=request)
+                record_ops_log(level, 'workflow', '发布单 %s %s' % (r.release_no, result_label),
+                               detail='应用：%s，镜像：%s，%s' % (r.app_name, r.image, msg), operator=who)
+                return APIResponse(data={
+                    'id': r.id, 'status': r.status, 'health_status': r.health_status,
+                    'ok': bool(health.get('ok')), 'message': msg,
+                    'comparison': health.get('comparison') or {}, 'health': health,
+                }, errcode=0 if r.status == 'RELEASED' else 5002,
+                    errmsg=None if r.status == 'RELEASED' else msg)
+            finally:
+                if not finalized:
+                    ReleaseOrder.objects.filter(id=r.id, active_op_id=op_id).update(
+                        status='FAILED', health_status='UNHEALTHY', active_op_id=None
+                    )
+                WorkloadReleaseLock.objects.filter(op_id=op_id).delete()
         if action == 'restart':
             # 只重启、不改镜像：改完配置/环境变量后让线上应用生效
-            if r.status not in ('RELEASED', 'FAILED', 'ROLLED_BACK'):
+            allowed_statuses = ('RELEASED', 'FAILED', 'ROLLED_BACK')
+            if r.status not in allowed_statuses:
                 return APIResponse(errcode=400, errmsg='只有已发布/发布失败/已回滚的发布单可以重启应用')
             if not _is_full_scope(request.user) and role != 'lead':
                 return APIResponse(errcode=403, errmsg='只有交付主管 / 超级管理员可以重启线上应用')
+            op_id, lock_err = _acquire_workload_lock(r, 'restart', who, allowed_statuses)
+            if not op_id:
+                return APIResponse(errcode=409, errmsg=lock_err)
+            finalized = False
             try:
-                info = k8s_release.restart(r)
-            except k8s_release.ReleaseError as e:
+                try:
+                    info = k8s_release.restart(r)
+                except k8s_release.ReleaseError as e:
+                    ReleaseOrder.objects.filter(id=r.id, active_op_id=op_id).update(
+                        health_status='UNHEALTHY', active_op_id=None
+                    )
+                    finalized = True
+                    record_audit(who, 'release', resource='发布单 %s' % r.release_no,
+                                 detail='重启失败：%s' % str(e), request=request, result='失败')
+                    return APIResponse(errcode=5002, errmsg=str(e))
+                except Exception as e:
+                    logger.error('重启应用异常: %s' % traceback.format_exc())
+                    ReleaseOrder.objects.filter(id=r.id, active_op_id=op_id).update(
+                        health_status='UNHEALTHY', active_op_id=None
+                    )
+                    finalized = True
+                    return APIResponse(errcode=5001, errmsg='重启异常：%s' % str(e)[:200])
+                rows = ReleaseOrder.objects.filter(id=r.id, active_op_id=op_id).update(
+                    health_status='HEALTHY' if info.get('healthy') else 'UNHEALTHY',
+                    active_op_id=None,
+                )
+                finalized = True
+                if rows == 0:
+                    return APIResponse(errcode=409, errmsg='重启操作已被后续操作或超时恢复接管，当前写回已忽略')
                 record_audit(who, 'release', resource='发布单 %s' % r.release_no,
-                             detail='重启失败：%s' % str(e), request=request, result='失败')
-                return APIResponse(errcode=5002, errmsg=str(e))
-            except Exception as e:
-                logger.error('重启应用异常: %s' % traceback.format_exc())
-                return APIResponse(errcode=5001, errmsg='重启异常：%s' % str(e)[:200])
-            r.health_status = 'HEALTHY' if info.get('healthy') else 'UNHEALTHY'
-            r.save(update_fields=['health_status'])
-            record_audit(who, 'release', resource='发布单 %s' % r.release_no,
-                         detail='重启应用 %s/%s（%s）' % (info['namespace'], info['deployment'],
-                                                      '就绪' if info.get('healthy') else '未全部就绪'),
-                         request=request)
-            record_ops_log('INFO', 'workflow', '发布单 %s 重启应用' % r.release_no,
-                           detail='%s/%s %s' % (info['namespace'], info['deployment'], info.get('message') or ''),
-                           operator=who)
-            return APIResponse(data={'restarted': True, 'deployment': info['deployment'],
-                                     'namespace': info['namespace'], 'restarted_at': info['restarted_at'],
-                                     'healthy': info.get('healthy'),
-                                     'message': info.get('message') or '已触发滚动重启'})
+                             detail='重启应用 %s/%s（%s）' % (info['namespace'], info['deployment'],
+                                                          '就绪' if info.get('healthy') else '未全部就绪'),
+                             request=request)
+                record_ops_log('INFO', 'workflow', '发布单 %s 重启应用' % r.release_no,
+                               detail='%s/%s %s' % (info['namespace'], info['deployment'], info.get('message') or ''),
+                               operator=who)
+                return APIResponse(data={'restarted': True, 'deployment': info['deployment'],
+                                         'namespace': info['namespace'], 'restarted_at': info['restarted_at'],
+                                         'healthy': info.get('healthy'),
+                                         'message': info.get('message') or '已触发滚动重启'})
+            finally:
+                if not finalized:
+                    ReleaseOrder.objects.filter(id=r.id, active_op_id=op_id).update(
+                        health_status='UNHEALTHY', active_op_id=None
+                    )
+                WorkloadReleaseLock.objects.filter(op_id=op_id).delete()
         if action == 'rollback':
-            if r.status not in ('RELEASED', 'FAILED'):
+            allowed_statuses = ('RELEASED', 'FAILED')
+            if r.status not in allowed_statuses:
                 return APIResponse(errcode=400, errmsg='只有已发布/发布失败的发布单可以回滚')
-            r.health_status = 'DEPLOYING'
-            r.save()
+            op_id, lock_err = _acquire_workload_lock(r, 'rollback', who, allowed_statuses)
+            if not op_id:
+                return APIResponse(errcode=409, errmsg=lock_err)
+            finalized = False
             try:
-                health = k8s_release.rollback(r)
-            except k8s_release.ReleaseError as e:
-                health = {'ok': False, 'healthy': False, 'message': str(e), 'pods': [],
-                          'deployment': {}, 'duration_ms': 0}
-            except Exception as e:
-                logger.error('回滚执行异常: %s' % traceback.format_exc())
-                health = {'ok': False, 'healthy': False, 'message': '回滚异常：%s' % str(e)[:200],
-                          'pods': [], 'deployment': {}, 'duration_ms': 0}
-            r.health_status = 'HEALTHY' if health.get('ok') else 'UNHEALTHY'
-            r.status = 'ROLLED_BACK' if health.get('ok') else 'FAILED'
-            r.duration_ms = health.get('duration_ms') or 0
-            r.health_detail = json.dumps(health, ensure_ascii=False, default=str)
-            r.save()
-            msg = health.get('message') or ('回滚成功' if r.status == 'ROLLED_BACK' else '回滚失败')
-            level = 'INFO' if r.status == 'ROLLED_BACK' else 'ERROR'
-            record_audit(who, 'release', resource='发布单 %s' % r.release_no,
-                         detail='%s：%s' % (r.status, msg), request=request)
-            record_ops_log(level, 'workflow', '发布单 %s %s' % (r.release_no, ('回滚成功' if r.status == 'ROLLED_BACK' else '回滚失败')),
-                           detail=msg, operator=who)
-            return APIResponse(data={
-                'id': r.id, 'status': r.status, 'health_status': r.health_status,
-                'ok': bool(health.get('ok')), 'message': msg, 'health': health,
-            }, errcode=0 if r.status == 'ROLLED_BACK' else 5002,
-                errmsg=None if r.status == 'ROLLED_BACK' else msg)
+                try:
+                    health = k8s_release.rollback(r)
+                except k8s_release.ReleaseError as e:
+                    health = {'ok': False, 'healthy': False, 'message': str(e), 'pods': [],
+                              'deployment': {}, 'duration_ms': 0}
+                except Exception as e:
+                    logger.error('回滚执行异常: %s' % traceback.format_exc())
+                    health = {'ok': False, 'healthy': False, 'message': '回滚异常：%s' % str(e)[:200],
+                              'pods': [], 'deployment': {}, 'duration_ms': 0}
+                new_health_status = 'HEALTHY' if health.get('ok') else 'UNHEALTHY'
+                new_status = 'ROLLED_BACK' if health.get('ok') else 'FAILED'
+                rows = ReleaseOrder.objects.filter(id=r.id, active_op_id=op_id).update(
+                    health_status=new_health_status,
+                    status=new_status,
+                    duration_ms=health.get('duration_ms') or 0,
+                    health_detail=json.dumps(health, ensure_ascii=False, default=str),
+                    active_op_id=None,
+                )
+                finalized = True
+                if rows == 0:
+                    return APIResponse(errcode=409, errmsg='回滚操作已被后续操作或超时恢复接管，当前写回已忽略')
+                r.refresh_from_db()
+                msg = health.get('message') or ('回滚成功' if r.status == 'ROLLED_BACK' else '回滚失败')
+                level = 'INFO' if r.status == 'ROLLED_BACK' else 'ERROR'
+                record_audit(who, 'release', resource='发布单 %s' % r.release_no,
+                             detail='%s：%s' % (r.status, msg), request=request)
+                record_ops_log(level, 'workflow', '发布单 %s %s' % (r.release_no, ('回滚成功' if r.status == 'ROLLED_BACK' else '回滚失败')),
+                               detail=msg, operator=who)
+                return APIResponse(data={
+                    'id': r.id, 'status': r.status, 'health_status': r.health_status,
+                    'ok': bool(health.get('ok')), 'message': msg, 'health': health,
+                }, errcode=0 if r.status == 'ROLLED_BACK' else 5002,
+                    errmsg=None if r.status == 'ROLLED_BACK' else msg)
+            finally:
+                if not finalized:
+                    ReleaseOrder.objects.filter(id=r.id, active_op_id=op_id).update(
+                        status='FAILED', health_status='UNHEALTHY', active_op_id=None
+                    )
+                WorkloadReleaseLock.objects.filter(op_id=op_id).delete()
         return APIResponse(errcode=400, errmsg='未知操作')

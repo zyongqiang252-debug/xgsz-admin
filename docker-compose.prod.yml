@@ -13,7 +13,7 @@ x-backend-env: &backend-env
   DB_HOST: mysql
   DB_PORT: "3306"
   DB_USER: root
-  DB_PASS: ${DB_PASS:-root123456}
+  DB_PASS: ${DB_PASS:?请在 .env 配置 DB_PASS}
   DB_TABLE: xgsz_admin
   CACHES_REDIS_HOST: redis
   CACHES_REDIS_PORT: "6379"
@@ -32,6 +32,9 @@ x-backend-env: &backend-env
   CHANNELS_REDIS_URL: redis://redis:6379/0
   KUBECONFIG_DIR: /root/.kube/clusters
   K8S_EXPECTED_CLUSTERS_COUNT: "8"
+  DEBUG: "False"
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:-*}
+  SECRET_KEY: ${SECRET_KEY:?请在 .env 配置 SECRET_KEY}
 
 services:
   mysql:
@@ -39,7 +42,7 @@ services:
     restart: unless-stopped
     command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
     environment:
-      MYSQL_ROOT_PASSWORD: ${DB_PASS:-root123456}
+      MYSQL_ROOT_PASSWORD: ${DB_PASS:?请在 .env 配置 DB_PASS}
       MYSQL_DATABASE: xgsz_admin
     volumes:
       - prod-mysql-data:/var/lib/mysql

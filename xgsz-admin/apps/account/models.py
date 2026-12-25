@@ -31,6 +31,7 @@ class User(AbstractUser):
         ('technician', '技术员'),
     )
     role = models.CharField(max_length=16, choices=ROLE_CHOICES, default='engineer', verbose_name='平台角色')
+    token_version = models.PositiveIntegerField(default=1, verbose_name='令牌版本')
 
     class Meta:
         db_table = 'users'

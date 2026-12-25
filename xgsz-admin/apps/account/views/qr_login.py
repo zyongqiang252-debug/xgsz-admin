@@ -6,16 +6,14 @@
 桌面轮询票据状态，确认后拿到登录 token 并进入平台。票据存 Redis，2 分钟有效。
 """
 import secrets
-from collections import defaultdict
 from urllib.parse import urlparse
 
 from django.contrib.auth import authenticate
 from django.core.cache import cache
 from rest_framework.views import APIView
 
-from apps.rbac.models import Role
 from utils.http_response import APIResponse
-from utils.jwt_token import create_token
+from utils.jwt_token import issue_user_token
 
 QR_TTL = 120
 QR_KEY = 'xgsz_qr_login:%s'
@@ -26,14 +24,7 @@ def _cache_key(ticket):
 
 
 def _login_payload(user):
-    permissions_list = Role.objects.filter(user__id=user.id).values(
-        'permissions__method', 'permissions__path')
-    permissions = defaultdict(list)
-    for item in permissions_list:
-        permissions[item.get('permissions__path')].append(item.get('permissions__method'))
-    for key in list(permissions.keys()):
-        permissions[key] = list(set(permissions[key]))
-    token = create_token({'username': user.username, 'permissions': permissions}, 1440)
+    token = issue_user_token(user, 1440)
     return {
         'token': token,
         'name': user.name,

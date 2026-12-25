@@ -15,11 +15,11 @@
 
 import logging
 import traceback
-from collections import defaultdict
 from decouple import config
 
 from django.contrib.auth import authenticate, login
-from django.db.models import Q
+from django.db import transaction
+from django.db.models import F, Q
 from django.http import JsonResponse
 from django_redis import get_redis_connection
 from rest_framework import status
@@ -30,13 +30,18 @@ from apps.account.serializers.users import UserInfoSerializer
 from apps.rbac.models import Role
 from utils.authorization import MyAuthentication
 from utils.http_response import APIResponse
-from utils.jwt_token import create_token
+from utils.jwt_token import issue_user_token
 from utils.csrf_disable import CsrfExemptSessionAuthentication
 from utils.code import RandCode
 from utils.pagination import MyPageNumberPagination
 from utils.permissions import MyPermission
 
 logger = logging.getLogger('default')
+
+
+def _bump_token_version(user_id):
+    """递增用户令牌版本以使既有 JWT 立即失效。"""
+    User.objects.filter(id=user_id).update(token_version=F('token_version') + 1)
 
 
 class UserLoginView(APIView):
@@ -62,17 +67,9 @@ class UserLoginView(APIView):
             if user and user.is_active:
                 login(request, user)
                 user_obj = user
-                permissions_list = Role.objects.filter(user__id=user_obj.id).all().values(
-                    'permissions__method', 'permissions__path'
-                )
-                permissions = defaultdict(list)
-                for i in permissions_list:
-                    permissions[i.get('permissions__path')].append(i.get('permissions__method'))
-                for key in permissions.keys():
-                    permissions[key] = list(set(permissions[key]))
                 pk = user_obj.id
 
-                token = create_token({'username': user_obj.username, 'permissions': permissions}, 1440)
+                token = issue_user_token(user_obj, 1440)
                 data = {"token": token, "name": user.name, "avatar": user.avatar, "id": pk,
                         "role": user.role, "is_superuser": user.is_superuser}
                 try:
@@ -210,10 +207,15 @@ class ResetPwdView(APIView):
                 if int(data['code']) != int(check_code):
                     return APIResponse(errcode=1011, errmsg='验证码已过期或不正确')
 
-                user = User.objects.get(email=data['username'])
-                user.set_password(data['password'])
-                user.save()
-                logger.info("密码修改成功, data={%s}" % str(data))
+                if conn.delete(data['username']) == 0:
+                    return APIResponse(errcode=1011, errmsg='验证码已过期或不正确')
+
+                with transaction.atomic():
+                    user = User.objects.get(email=data['username'])
+                    user.set_password(data['password'])
+                    user.save(update_fields=['password'])
+                    _bump_token_version(user.id)
+                logger.info("密码修改成功, username=%s" % str(data['username']))
                 return APIResponse(errcode=0, errmsg='密码修改成功')
 
             return APIResponse(errcode=1011, errmsg='验证码已过期或不正确')
@@ -247,9 +249,11 @@ class ChangePwdView(APIView):
                 return APIResponse(errcode=403, errmsg='无权限修改')
 
             if email is not None and password is not None:
-                user = User.objects.get(email=email)
-                user.set_password(password)
-                user.save()
+                with transaction.atomic():
+                    user = User.objects.get(email=email)
+                    user.set_password(password)
+                    user.save(update_fields=['password'])
+                    _bump_token_version(user.id)
                 logger.info("用户%s, 密码修改成功！" % str(request.user.name))
                 return APIResponse(data={'msg': '密码修改成功'})
             return APIResponse(errcode=1012, errmsg='登录过期,请重新登录后再试！')
@@ -290,10 +294,17 @@ class UserRoleView(APIView):
                 role_obj = Role.objects.filter(name=label).first()
                 if not role_obj:
                     return APIResponse(errcode=400, errmsg='角色未初始化，请先执行 seed_roles')
-                old_role = user_obj.role
-                user_obj.role = role_key
-                user_obj.roles.set([role_obj])
-                user_obj.save(update_fields=['role'])
+                is_super = (role_key == 'superadmin')
+                with transaction.atomic():
+                    if user_obj.is_superuser and not is_super:
+                        if not User.objects.filter(is_superuser=True, is_active=True).exclude(id=user_obj.id).exists():
+                            return APIResponse(errcode=400, errmsg='至少保留一个启用的超级管理员')
+                    old_role = user_obj.role
+                    user_obj.role = role_key
+                    user_obj.is_superuser = is_super
+                    user_obj.roles.set([role_obj])
+                    user_obj.save(update_fields=['role', 'is_superuser'])
+                    _bump_token_version(user_obj.id)
                 try:
                     from apps.ops.views import record_audit
                     record_audit(getattr(request.user, 'name', None), 'role',
@@ -303,9 +314,19 @@ class UserRoleView(APIView):
                     pass
                 return APIResponse(data={'msg': '角色已更新为 %s' % label})
             # 兼容旧方式：roles 列表
-            user_obj.roles.clear()
-            user_obj.roles.add(*payload['roles'])
-            user_obj.save()
+            role_ids = payload.get('roles')
+            if not isinstance(role_ids, (list, tuple)):
+                return APIResponse(errcode=400, errmsg='无效的角色列表')
+            selected_roles = list(Role.objects.filter(id__in=role_ids))
+            is_super = any(r.name == '超级管理员' for r in selected_roles)
+            with transaction.atomic():
+                if user_obj.is_superuser and not is_super:
+                    if not User.objects.filter(is_superuser=True, is_active=True).exclude(id=user_obj.id).exists():
+                        return APIResponse(errcode=400, errmsg='至少保留一个启用的超级管理员')
+                user_obj.is_superuser = is_super
+                user_obj.roles.set(selected_roles)
+                user_obj.save(update_fields=['is_superuser'])
+                _bump_token_version(user_obj.id)
             return APIResponse(data={'msg': '用户角色更新成功'})
         except Exception as e:
             logger.error('用户角色更新异常: %s' % str(traceback.format_exc()))
@@ -346,7 +367,7 @@ class AccountInfoView(APIView):
                     return APIResponse(data=page_ser.data)
 
             else:
-                query_user = User.objects.filter(name=request.user.name)
+                query_user = User.objects.filter(id=request.user.id)
                 paginator = MyPageNumberPagination()
                 query_users = paginator.paginate_queryset(query_user, self.request, view=self)
                 serializer_user_info = UserInfoSerializer(query_users, many=True)
@@ -381,7 +402,7 @@ class AccountInfoView(APIView):
                 return APIResponse(errcode=400, errmsg='%s仅限 1 人' % label)
             u = User(username=username, name=name, mobile=data.get('mobile') or '',
                      email=data.get('email') or '', department=data.get('department') or '',
-                     role=role_key)
+                     role=role_key, is_superuser=(role_key == 'superadmin'))
             u.set_password(password)
             u.save()
             role_obj = Role.objects.filter(name=label).first()
@@ -403,7 +424,23 @@ class AccountInfoView(APIView):
             return APIResponse(errcode=403, errmsg='无权限修改用户')
         try:
             data = request.data
-            User.objects.filter(id=data['id']).update(is_active=data['is_active'])
+            raw_active = data['is_active']
+            if isinstance(raw_active, str):
+                is_active = raw_active.strip().lower() in ('true', '1', 'yes')
+            else:
+                is_active = bool(raw_active)
+
+            with transaction.atomic():
+                target = User.objects.select_for_update().filter(id=data['id']).first()
+                if not target:
+                    return APIResponse(errcode=404, errmsg='用户不存在')
+                if not is_active and target.is_superuser:
+                    if not User.objects.filter(is_superuser=True, is_active=True).exclude(id=target.id).exists():
+                        return APIResponse(errcode=400, errmsg='至少保留一个启用的超级管理员')
+                update_kwargs = {'is_active': is_active}
+                if not is_active:
+                    update_kwargs['token_version'] = F('token_version') + 1
+                User.objects.filter(id=target.id).update(**update_kwargs)
             return APIResponse(data={'msg': '更新用户成功'})
         except Exception as e:
             logger.error('更新用户异常：%s' % str(traceback.format_exc()))
@@ -460,11 +497,13 @@ class UserResetPasswordView(APIView):
             return APIResponse(errcode=400, errmsg='缺少用户 id')
         if len(password) < 6:
             return APIResponse(errcode=400, errmsg='新密码至少 6 位')
-        target = User.objects.filter(id=uid).first()
-        if not target:
-            return APIResponse(errcode=404, errmsg='用户不存在')
-        target.set_password(password)
-        target.save(update_fields=['password'])
+        with transaction.atomic():
+            target = User.objects.filter(id=uid).first()
+            if not target:
+                return APIResponse(errcode=404, errmsg='用户不存在')
+            target.set_password(password)
+            target.save(update_fields=['password'])
+            _bump_token_version(target.id)
         try:
             from apps.ops.views import record_audit
             record_audit(getattr(request.user, 'name', None), 'reset_password',
@@ -507,6 +546,7 @@ class UserProfileView(APIView):
         u = request.user
         data = request.data
         new_pwd = data.get('new_password')
+        password_changed = False
         if new_pwd:
             old_pwd = data.get('old_password') or ''
             if not u.check_password(old_pwd):
@@ -514,13 +554,17 @@ class UserProfileView(APIView):
             if len(str(new_pwd)) < 6:
                 return APIResponse(errcode=4002, errmsg='新密码至少 6 位')
             u.set_password(new_pwd)
+            password_changed = True
         if data.get('name') is not None:
             u.name = data.get('name')
         if data.get('email') is not None:
             u.email = data.get('email')
         if data.get('mobile') is not None:
             u.mobile = data.get('mobile')
-        if data.get('department') is not None and hasattr(u, 'department'):
+        if getattr(u, 'is_superuser', False) and data.get('department') is not None and hasattr(u, 'department'):
             u.department = data.get('department')
-        u.save()
+        with transaction.atomic():
+            u.save()
+            if password_changed:
+                _bump_token_version(u.id)
         return APIResponse(data={'msg': '保存成功'})

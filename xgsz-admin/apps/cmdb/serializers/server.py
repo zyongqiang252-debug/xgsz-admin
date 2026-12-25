@@ -32,6 +32,19 @@ class ServerSerializer(serializers.ModelSerializer):
         model = Server
         fields = "__all__"
 
+    def validate(self, attrs):
+        if self.instance is not None:
+            req_id = attrs.get('instance_id')
+            if req_id is None and hasattr(self, 'initial_data') and isinstance(self.initial_data, dict):
+                req_id = self.initial_data.get('instance_id')
+            if req_id not in (None, '') and str(req_id) != str(self.instance.instance_id):
+                raise serializers.ValidationError({'instance_id': '不允许修改服务器主键 instance_id'})
+        return attrs
+
+    def update(self, instance, validated_data):
+        validated_data.pop('instance_id', None)
+        return super(ServerSerializer, self).update(instance, validated_data)
+
     def to_representation(self, instance):
         ret = super(ServerSerializer, self).to_representation(instance)
 

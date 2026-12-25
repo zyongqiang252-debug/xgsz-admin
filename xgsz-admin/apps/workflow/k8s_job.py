@@ -102,13 +102,74 @@ def _pod_problem(cluster, namespace, job_name):
     return '', ''
 
 
+def _has_active_pods(cluster, namespace, job_name):
+    """检查 Job 是否仍有未结束（phase not in Succeeded/Failed）的 Pod"""
+    try:
+        pods = core_v1(cluster).list_namespaced_pod(
+            namespace, label_selector='job-name=%s' % job_name).items
+    except ApiException as e:
+        if e.status == 404:
+            return False, ''
+        return True, '查询 Pod 状态失败：%s' % str(e)[:120]
+    except Exception as e:
+        return True, '查询 Pod 状态异常：%s' % str(e)[:120]
+    for p in pods:
+        p_phase = getattr(getattr(p, 'status', None), 'phase', '') or ''
+        if p_phase not in ('Succeeded', 'Failed'):
+            p_name = getattr(getattr(p, 'metadata', None), 'name', '?')
+            return True, '仍有活跃 Pod：%s(%s)' % (p_name, p_phase or 'Unknown')
+    return False, ''
+
+
+def _terminate_job(cluster, namespace, job_name, wait_seconds=15):
+    """前台级联删除 Job，并确认 Job 与活跃 Pod 均已退出"""
+    batch_api = batch_v1(cluster)
+    try:
+        batch_api.delete_namespaced_job(
+            name=job_name,
+            namespace=namespace,
+            propagation_policy='Foreground',
+        )
+    except ApiException as e:
+        if e.status != 404:
+            return False, '删除 Job 失败：%s' % str(e)[:160]
+    except Exception as e:
+        return False, '删除 Job 异常：%s' % str(e)[:160]
+
+    deadline = time.time() + max(float(wait_seconds or 0), 0)
+    interval = min(0.5, max(float(wait_seconds or 0) / 10.0, 0.05))
+    last_reason = '等待 Job 及 Pod 终止超时'
+    while True:
+        job_gone = False
+        try:
+            batch_api.read_namespaced_job_status(name=job_name, namespace=namespace)
+            last_reason = 'Job %s 仍存在' % job_name
+        except ApiException as e:
+            if e.status == 404:
+                job_gone = True
+            else:
+                last_reason = '查询 Job 状态失败：%s' % str(e)[:120]
+        except Exception as e:
+            last_reason = '查询 Job 状态异常：%s' % str(e)[:120]
+
+        if job_gone:
+            active, active_msg = _has_active_pods(cluster, namespace, job_name)
+            if not active:
+                return True, 'Job 及 Pod 已确认终止'
+            last_reason = active_msg
+
+        if time.time() >= deadline:
+            return False, last_reason
+        time.sleep(interval)
+
+
 def run_step_job(cluster='kind', namespace='default', step_name='step', image='nginx:alpine',
-                 command='', cpu='500m', memory='256Mi', gpu=0, timeout=300):
-    """创建 Job 并等待结束，返回 dict(ok, output, job, phase, elapsed, message)"""
+                 command='', cpu='500m', memory='256Mi', gpu=0, timeout=300, job_name=None):
+    """创建 Job 并等待结束，返回 dict(ok, output, job, phase, elapsed, message, terminated, cleanup_msg)"""
     namespace = (namespace or 'default').strip() or 'default'
     image = (image or '').strip() or 'nginx:alpine'
     timeout = max(int(timeout or 300), 10)
-    job_name = 'xgsz-wf-%s-%s' % (_safe(step_name), uuid.uuid4().hex[:6])
+    job_name = (job_name or '').strip() or ('xgsz-wf-%s-%s' % (_safe(step_name), uuid.uuid4().hex[:6]))
 
     container = client.V1Container(
         name='step',
@@ -148,13 +209,16 @@ def run_step_job(cluster='kind', namespace='default', step_name='step', image='n
     api = batch_v1(cluster)
     phase, ok = 'Running', False
     problem = ('', '')
+    poll_err = ''
     deadline = started + timeout + 60
     while time.time() < deadline:
         time.sleep(3)
         try:
             job = api.read_namespaced_job_status(name=job_name, namespace=namespace)
         except ApiException as e:
-            raise StepJobError('查询 Job 状态失败：%s' % str(e)[:160])
+            phase, ok = 'Error', False
+            poll_err = '查询 Job 状态失败：%s' % str(e)[:160]
+            break
         for cond in (job.status.conditions or []):
             if cond.type == 'Complete' and cond.status == 'True':
                 ok, phase = True, 'Succeeded'
@@ -173,14 +237,41 @@ def run_step_job(cluster='kind', namespace='default', step_name='step', image='n
     output = _pod_output(cluster, namespace, job_name)
     if problem[0]:
         output = ('容器无法启动：%s\n%s\n' % (problem[0], problem[1])) + output
+    elif poll_err:
+        output = (poll_err + '\n' + output).strip()
+
+    terminated = True
+    cleanup_msg = ''
+    if phase == 'Succeeded':
+        terminated = True
+        cleanup_msg = 'Job 已完成'
+    elif phase == 'Failed':
+        active, active_msg = _has_active_pods(cluster, namespace, job_name)
+        if active:
+            terminated, cleanup_msg = _terminate_job(cluster, namespace, job_name)
+        else:
+            terminated = True
+            cleanup_msg = 'Job 已结束，无活跃 Pod'
+    else:
+        # 早退（_pod_problem）、超时（Running）或轮询 ApiException（Error）：强制前台级联删除
+        terminated, cleanup_msg = _terminate_job(cluster, namespace, job_name)
+
     elapsed = round(time.time() - started, 1)
     if phase == 'Running':
         phase = 'Timeout'
+    if phase == 'Timeout':
+        message = '步骤超时（%ss）' % timeout
+    elif phase == 'Error':
+        message = poll_err or '查询 Job 状态失败'
+    else:
+        message = '步骤完成（%s）' % phase
     return {
         'ok': ok,
         'output': output,
         'job': job_name,
         'phase': phase,
         'elapsed': elapsed,
-        'message': ('步骤完成（%s）' % phase) if phase != 'Timeout' else '步骤超时（%ss）' % timeout,
+        'message': message,
+        'terminated': bool(terminated),
+        'cleanup_msg': cleanup_msg,
     }

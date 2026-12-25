@@ -47,6 +47,8 @@ class InferenceTask(models.Model):
     image_pull_secret = models.CharField(max_length=128, verbose_name='镜像拉取密钥', null=True, blank=True)
     pod_name = models.CharField(max_length=128, verbose_name='Pod 名称', null=True, blank=True)
     owner = models.CharField(max_length=64, verbose_name='负责人', null=True, blank=True)
+    owner_user = models.ForeignKey('account.User', on_delete=models.SET_NULL, null=True, blank=True,
+                                   related_name='inference_tasks', verbose_name='归属用户')
     probe_port = models.IntegerField(verbose_name='存活探针端口', null=True, blank=True,
                                      help_text='填写后生成 livenessProbe(httpGet)，假死自动重启')
     probe_path = models.CharField(max_length=128, verbose_name='存活探针路径', null=True, blank=True, default='/healthz')
@@ -69,3 +71,26 @@ class InferenceTask(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class UserClusterScope(models.Model):
+    """用户集群与命名空间授权范围"""
+    user = models.ForeignKey(
+        'account.User', on_delete=models.CASCADE,
+        related_name='cluster_scopes', verbose_name='用户'
+    )
+    cluster = models.CharField(max_length=64, default='*', verbose_name='集群（*表示全部）')
+    namespace = models.CharField(max_length=64, verbose_name='命名空间（*表示非系统空间）')
+    allow_inference = models.BooleanField(default=True, verbose_name='允许推理任务')
+    allow_release = models.BooleanField(default=False, verbose_name='允许发布部署')
+    allow_workflow = models.BooleanField(default=False, verbose_name='允许K8s编排')
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name='创建时间')
+
+    class Meta:
+        db_table = 'k8s_user_cluster_scope'
+        verbose_name = '用户集群命名空间授权'
+        verbose_name_plural = verbose_name
+        unique_together = ('user', 'cluster', 'namespace')
+
+    def __str__(self):
+        return '%s:%s/%s' % (self.user_id, self.cluster, self.namespace)

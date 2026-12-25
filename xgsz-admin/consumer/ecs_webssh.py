@@ -77,7 +77,6 @@ class EcsSSHConsumer(WebsocketConsumer):
     def loop_read(self):
         while True:
             data = self.chan.recv(32 * 1024)
-            print('read: {!r}'.format(data))
             if not data:
                 self.close(3333)
                 break
@@ -87,7 +86,6 @@ class EcsSSHConsumer(WebsocketConsumer):
         data = text_data or bytes_data
         if data:
             data = json.loads(data)
-            print('write: {!r}'.format(data))
             resize = data.get('resize')
             if resize and len(resize) == 2:
                 self.chan.resize_pty(*resize)
@@ -95,30 +93,45 @@ class EcsSSHConsumer(WebsocketConsumer):
                 self.chan.send(data['data'])
 
     def disconnect(self, code):
-        self.ssh.close()
-        self.chan.close()
-        print('Connection close')
+        if self.chan is not None:
+            try:
+                self.chan.close()
+            except Exception:
+                pass
+        if self.ssh is not None:
+            try:
+                self.ssh.close()
+            except Exception:
+                pass
 
     def connect(self):
-        print('connect ing', self.scope)
-        self.id = self.scope['url_route']['kwargs'].get('ecs_id')
-        self.width = int(self.scope['url_route']['kwargs'].get('cols'))
-        self.height = int(self.scope['url_route']['kwargs'].get('rows'))
+        user_obj = self.scope.get('user')
+        if (
+            not isinstance(user_obj, User)
+            or not getattr(user_obj, 'is_authenticated', False)
+            or not user_obj.is_active
+            or not user_obj.is_superuser
+        ):
+            self.close(code=4403)
+            return
+
+        kwargs = self.scope.get('url_route', {}).get('kwargs', {})
+        self.id = (kwargs.get('ecs_id') or '').strip()
+        try:
+            self.width = int(kwargs.get('cols'))
+            self.height = int(kwargs.get('rows'))
+        except (TypeError, ValueError):
+            self.close(code=4400)
+            return
+        if self.width <= 0 or self.height <= 0 or not self.id:
+            self.close(code=4400)
+            return
+        if not Server.objects.filter(pk=self.id).exists():
+            self.close(code=4404)
+            return
+
         self.accept()
         self.send(text_data='Connecting ...\r\n')
-        name = self.scope['user']
-        user_obj = User.objects.filter(name=name).first()
-        user_group = user_obj.roles.all()
-        print("用户: %s, 所属权限组：%s, 连接了ecs资产: %s" % (str(user_group[0]).strip(), str(user_group[0]).strip(), str(self.id)))
-        if user_group:
-            group = str(user_group[0]).strip()
-            if group == 'ops' and user_obj.is_superuser:
-                pass
-            else:
-                self.check_permissions()
-        else:
-            self.check_permissions()
-
         self._init()
 
     def _init(self):
@@ -126,13 +139,10 @@ class EcsSSHConsumer(WebsocketConsumer):
         if not host:
             self.send(text_data='Unknown host\r\n')
             self.close()
+            return
         try:
-
             ssh_obj = EcsAuthSSH.objects.filter(server_type='linux').first()
-            # raise Exception('私钥或者密码必须有一个不为空')
-            print('连接的服务器id：', self.id)
-
-            print(ssh_obj.type)
+            ssh = None
             if ssh_obj is not None:
                 if ssh_obj.type == 'password' and self.id:
                     ssh = SSH(hostname=host.private_ip, port=ssh_obj.port, username=ssh_obj.username,
@@ -140,16 +150,15 @@ class EcsSSHConsumer(WebsocketConsumer):
                 elif ssh_obj.type == 'key' and self.id:
                     ssh = SSH(hostname=host.private_ip, port=ssh_obj.port, username=ssh_obj.username,
                               pkey=ssh_obj.key, )
-            else:
+            if ssh is None:
                 self.close()
-                return '没有配置认证方式'
+                return
 
             self.ssh = ssh.get_client()
             self.chan = self.ssh.invoke_shell(term='xterm')
             self.chan.transport.set_keepalive(30)
             Thread(target=self.loop_read).start()
         except Exception as e:
-            print('连接出现异常', e)
             self.send(text_data=f'主机连接失败: {e}\r\n')
             self.close()
             return

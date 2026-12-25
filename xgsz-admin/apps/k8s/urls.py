@@ -27,7 +27,7 @@ from apps.k8s.views.scale import DeploymentScaleViews
 from apps.k8s.views.inference import (InferenceTaskView, InferenceTaskDetailView, InferenceTaskStopView,
                                       InferenceTaskLogsView, InferenceTaskUsageView, InferenceMetaView,
                                       InferenceTaskEventsView, InferenceTaskRerunView,
-                                      InferenceTaskRenameView)
+                                      InferenceTaskRenameView, ClusterScopeView)
 from apps.k8s.views.node_manage import (ManagedNodeListView, ManagedNodeDetailView,
                                         ManagedNodeCordonView, ManagedNodeDrainView,
                                         ManagedNodeLabelsView, ManagedNodeTaintsView,
@@ -62,6 +62,7 @@ urlpatterns = [
     url(r'^(?P<version>[v1|v2]+)/inference/task/(?P<pk>\d+)/rerun$', InferenceTaskRerunView.as_view(), name='inference_task_rerun'),
     url(r'^(?P<version>[v1|v2]+)/inference/task/(?P<pk>\d+)/rename$', InferenceTaskRenameView.as_view(), name='inference_task_rename'),
     url(r'^(?P<version>[v1|v2]+)/inference/task/(?P<pk>\d+)/usage$', InferenceTaskUsageView.as_view(), name='inference_task_usage'),
+    url(r'^(?P<version>[v1|v2]+)/scopes$', ClusterScopeView.as_view(), name='cluster_scopes'),
     # 节点/机器管理（集群感知）
     url(r'^(?P<version>[v1|v2]+)/manage/nodes$', ManagedNodeListView.as_view(), name='managed_nodes'),
     url(r'^(?P<version>[v1|v2]+)/manage/node/detail$', ManagedNodeDetailView.as_view(), name='managed_node_detail'),

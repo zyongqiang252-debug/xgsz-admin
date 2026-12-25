@@ -49,10 +49,28 @@ class MyAuthentication(BaseAuthentication):
         if not result['status']:
             raise AuthenticationFailed(result)
 
+        payload = result['data'] or {}
+        uid = payload.get('uid')
+        username = payload.get('username')
+
         try:
-            user = User.objects.get(username=result['data'].get('username'))
+            if uid is not None:
+                user = User.objects.get(id=uid)
+            else:
+                user = User.objects.get(username=username)
         except User.DoesNotExist:
             raise AuthenticationFailed('User does not exist')
+
+        if not user.is_active:
+            raise AuthenticationFailed({'msg': '账号已被禁用', 'status': 401})
+
+        token_tv = payload.get('tv')
+        try:
+            if token_tv is None or int(token_tv) != int(user.token_version or 1):
+                raise AuthenticationFailed({'msg': '登录凭证已失效，请重新登录', 'status': 401})
+        except (TypeError, ValueError):
+            raise AuthenticationFailed({'msg': '登录凭证已失效，请重新登录', 'status': 401})
+
         return user, token
 
     def authenticate_header(self, request):

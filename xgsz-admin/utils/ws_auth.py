@@ -15,14 +15,10 @@
 """
 
 import os
-import traceback
 from urllib.parse import parse_qs
 
 from channels.auth import AuthMiddlewareStack
 from channels.db import database_sync_to_async
-from django.contrib.auth.models import AnonymousUser
-from django.contrib.auth import get_user_model
-from rest_framework.exceptions import AuthenticationFailed
 
 from apps.account.models import User
 from utils.jwt_token import parse_payload
@@ -33,16 +29,20 @@ os.environ["DJANGO_ALLOW_ASYNC_UNSAFE"] = "true"
 
 
 @database_sync_to_async
-def get_user(username):
+def get_user(uid=None, username=None):
     try:
-        return User.objects.get(username=username)
+        if uid is not None:
+            return User.objects.get(id=uid)
+        if username:
+            return User.objects.get(username=username)
     except User.DoesNotExist:
-        return AnonymousUser()
+        return None
+    return None
 
 
 class QueryAuthMiddleware:
     """
-    Custom middleware (insecure) that takes user IDs from the query string.
+    Authenticate WebSocket connections using JWT token in query string.
     """
 
     def __init__(self, app):
@@ -50,33 +50,38 @@ class QueryAuthMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        # Look up user from query string (you should also do things like
-        # checking if it is a valid user ID, or if scope["user"] is already
-        # populated).
-        token = parse_qs(scope["query_string"].decode("utf8"))["token"][0]
+        raw_qs = scope.get('query_string', b'')
+        if isinstance(raw_qs, bytes):
+            raw_qs = raw_qs.decode('utf-8', errors='ignore')
+        params = parse_qs(raw_qs)
+        tokens = params.get('token') or []
+        token = tokens[0].strip() if tokens else ''
+        if not token:
+            await send({'type': 'websocket.close', 'code': 4401})
+            return
 
-        # Try to authenticate the user
+        result = parse_payload(token)
+        if not result.get('status'):
+            await send({'type': 'websocket.close', 'code': 4401})
+            return
+
+        payload = result.get('data') or {}
+        user = await get_user(uid=payload.get('uid'), username=payload.get('username'))
+        if user is None or not user.is_active:
+            await send({'type': 'websocket.close', 'code': 4401})
+            return
+
+        token_tv = payload.get('tv')
         try:
-            # This will automatically validate the token and raise an error if token is invalid
-            result = parse_payload(token)
-            if not result['status']:
-                raise AuthenticationFailed(result)
+            if token_tv is None or int(token_tv) != int(user.token_version or 1):
+                await send({'type': 'websocket.close', 'code': 4401})
+                return
+        except (TypeError, ValueError):
+            await send({'type': 'websocket.close', 'code': 4401})
+            return
 
-            username = result['data'].get('username')
-
-            scope['user'] = await get_user(username)
-        except Exception:
-            print(traceback.format_exc())
-            raise AuthenticationFailed('认证失败！')
-
-            # Will return a dictionary like -
-            # {
-            #     "token_type": "access",
-            #     "exp": 1568770772,
-            #     "jti": "5c15e80d65b04c20ad34d77b6703251b",
-            #     "user_id": 6
-            # }
-            # Get the user using ID
+        scope = dict(scope)
+        scope['user'] = user
         return await self.app(scope, receive, send)
 
 

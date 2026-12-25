@@ -6,7 +6,7 @@ import random
 import traceback
 from datetime import datetime
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.forms.models import model_to_dict
 from rest_framework.views import APIView
@@ -83,14 +83,17 @@ def _get_model(asset_type):
     return info['model'] if info else None
 
 
-def _build_kwargs(asset_type, data):
+def _build_kwargs(asset_type, data, for_update=False):
     """从请求数据中提取该资产类型可用且模型真实存在的字段"""
     allowed = COMMON_FIELDS + TYPE_FIELDS.get(asset_type, [])
     model = _get_model(asset_type)
     model_fields = {f.name for f in model._meta.get_fields()} if model else set()
+    excluded = {'id', 'asset_no', 'created_at', 'updated_at'}
+    if for_update and model is not None:
+        excluded.add(model._meta.pk.name)
     kwargs = {}
     for k, v in data.items():
-        if k in allowed and k in model_fields and v is not None and k not in ('id', 'asset_no', 'created_at', 'updated_at'):
+        if k in allowed and k in model_fields and v is not None and k not in excluded:
             kwargs[k] = v
     return kwargs
 
@@ -163,6 +166,8 @@ class AssetView(APIView):
                 kwargs['instance_id'] = request.data.get('instance_id') or generate_asset_no('SRV')
             if not kwargs.get('hostname'):
                 kwargs['hostname'] = display_name or kwargs['instance_id']
+            if model.objects.filter(instance_id=kwargs['instance_id']).exists():
+                return APIResponse(errcode=400, errmsg='服务器实例 ID 已存在：%s' % kwargs['instance_id'])
         if not kwargs.get('asset_no'):
             kwargs['asset_no'] = generate_asset_no(info['prefix'])
         try:
@@ -170,6 +175,8 @@ class AssetView(APIView):
             record_change(asset_type, obj.pk, obj.asset_no, 'create', getattr(request.user, 'name', None),
                           old=None, new='创建资产')
             return APIResponse(data=serialize_asset(obj, asset_type))
+        except IntegrityError as e:
+            return APIResponse(errcode=400, errmsg='资产主键或唯一编号已存在：%s' % str(e)[:160])
         except Exception as e:
             logger.error('创建资产失败: %s' % traceback.format_exc())
             return APIResponse(errcode=500, errmsg='创建资产失败: %s' % str(e))
@@ -201,7 +208,11 @@ class AssetDetailView(APIView):
         obj, model = self._get_obj(asset_type, kwargs.get('pk'))
         if not obj:
             return APIResponse(errcode=404, errmsg='资产不存在')
-        kwargs_data = _build_kwargs(asset_type, request.data)
+        pk_name = model._meta.pk.name
+        req_pk = request.data.get(pk_name)
+        if req_pk not in (None, '') and str(req_pk) != str(obj.pk):
+            return APIResponse(errcode=400, errmsg='不允许修改资产主键（%s）' % pk_name)
+        kwargs_data = _build_kwargs(asset_type, request.data, for_update=True)
         changes = []
         for k, v in kwargs_data.items():
             old = getattr(obj, k, None)
@@ -209,11 +220,13 @@ class AssetDetailView(APIView):
                 changes.append((k, str(old), str(v)))
                 setattr(obj, k, v)
         try:
-            obj.save()
+            obj.save(force_update=True)
             for field, old, new in changes:
                 record_change(asset_type, obj.pk, obj.asset_no, 'update', getattr(request.user, 'name', None),
                               field=field, old=old, new=new)
             return APIResponse(data=serialize_asset(obj, asset_type))
+        except IntegrityError as e:
+            return APIResponse(errcode=400, errmsg='更新资产违反唯一性约束：%s' % str(e)[:160])
         except Exception as e:
             logger.error('更新资产失败: %s' % traceback.format_exc())
             return APIResponse(errcode=500, errmsg='更新资产失败: %s' % str(e))
@@ -275,14 +288,24 @@ class AssetImportView(APIView):
                             kwargs['instance_id'] = item.get('instance_id') or generate_asset_no('SRV')
                         if not kwargs.get('hostname'):
                             kwargs['hostname'] = display_name or kwargs['instance_id']
+                        if model.objects.filter(instance_id=kwargs['instance_id']).exists():
+                            errors.append('实例 ID 已存在: %s' % kwargs['instance_id'])
+                            continue
                     if not kwargs.get('asset_no'):
                         kwargs['asset_no'] = generate_asset_no(info['prefix'])
-                    obj = model.objects.create(**kwargs)
+                    try:
+                        with transaction.atomic():
+                            obj = model.objects.create(**kwargs)
+                    except IntegrityError as ie:
+                        errors.append('主键或唯一标识冲突: %s' % str(ie)[:120])
+                        continue
                     record_change(asset_type, obj.pk, obj.asset_no, 'create', operator, old=None, new='批量导入')
                     created += 1
         except Exception as e:
             logger.error('批量导入失败: %s' % traceback.format_exc())
             return APIResponse(errcode=500, errmsg='批量导入失败: %s' % str(e))
+        if created == 0 and errors:
+            return APIResponse(errcode=400, errmsg='；'.join(errors[:5]), data={'created': created, 'errors': errors})
         return APIResponse(data={'created': created, 'errors': errors})
 
 

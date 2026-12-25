@@ -121,6 +121,8 @@ class ReleaseOrder(models.Model):
     status = models.CharField(max_length=16, choices=STATUS_CHOICES, default='PENDING', verbose_name='状态')
     reason = models.CharField(max_length=256, null=True, blank=True, verbose_name='变更说明')
     creator = models.CharField(max_length=64, null=True, blank=True, verbose_name='创建人')
+    creator_user = models.ForeignKey('account.User', on_delete=models.SET_NULL, null=True, blank=True,
+                                     related_name='release_orders', verbose_name='创建用户')
     approver = models.CharField(max_length=64, null=True, blank=True, verbose_name='审批人')
     approver_remark = models.CharField(max_length=256, null=True, blank=True, verbose_name='审批意见')
     k8s_deployment = models.CharField(max_length=128, null=True, blank=True, verbose_name='K8s Deployment')
@@ -129,6 +131,7 @@ class ReleaseOrder(models.Model):
     health_status = models.CharField(max_length=16, choices=HEALTH_CHOICES, default='UNKNOWN', verbose_name='健康状态')
     health_detail = models.TextField(null=True, blank=True, verbose_name='健康检查详情', help_text='JSON')
     executed_by = models.CharField(max_length=64, null=True, blank=True, verbose_name='发布执行人')
+    active_op_id = models.CharField(max_length=64, null=True, blank=True, verbose_name='当前操作标识')
     duration_ms = models.IntegerField(null=True, blank=True, verbose_name='发布耗时(毫秒)')
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='创建时间')
     approved_at = models.DateTimeField(null=True, blank=True, verbose_name='审批时间')
@@ -142,6 +145,28 @@ class ReleaseOrder(models.Model):
 
     def __str__(self):
         return '%s %s %s' % (self.release_no, self.app_name, self.status)
+
+
+class WorkloadReleaseLock(models.Model):
+    """工作负载发布互斥锁：同一 (cluster, namespace, deployment) 同时只允许一个操作"""
+    cluster = models.CharField(max_length=64, verbose_name='集群')
+    namespace = models.CharField(max_length=64, verbose_name='命名空间')
+    deployment = models.CharField(max_length=128, verbose_name='Deployment')
+    release_order = models.ForeignKey(ReleaseOrder, on_delete=models.CASCADE, related_name='workload_locks')
+    op_id = models.CharField(max_length=64, unique=True, verbose_name='操作标识')
+    action = models.CharField(max_length=16, default='execute', verbose_name='操作类型')
+    locked_by = models.CharField(max_length=64, null=True, blank=True, verbose_name='持锁人')
+    locked_at = models.DateTimeField(auto_now_add=True, verbose_name='加锁时间')
+    expires_at = models.DateTimeField(verbose_name='锁过期时间')
+
+    class Meta:
+        db_table = 'ops_workload_release_lock'
+        verbose_name = '工作负载发布锁'
+        verbose_name_plural = verbose_name
+        unique_together = ('cluster', 'namespace', 'deployment')
+
+    def __str__(self):
+        return '%s/%s/%s (%s)' % (self.cluster, self.namespace, self.deployment, self.op_id)
 
 
 class AlertState(models.Model):
